@@ -383,12 +383,12 @@ async function renderHome(root) {
       <p class="saying">${esc(sayingFor())}</p>
       ${MTNS}
     </section>
-    ${OFFICE || RO() ? "" : `${SALARY() ? '<div class="card accent brief" id="brief"><div class="muted small">Loading daily briefing…</div></div>' : '<div class="card accent clock" id="clock"><div class="muted small">Loading time clock…</div></div>'}
+    ${OFFICE || RO() || NOCLOCK() ? "" : `${SALARY() ? '<div class="card accent brief" id="brief"><div class="muted small">Loading daily briefing…</div></div>' : '<div class="card accent clock" id="clock"><div class="muted small">Loading time clock…</div></div>'}
     <div id="mytimer" class="section"></div>`}
     <div id="todos" class="section"></div>
     <div id="msgs" class="section"></div>
     <div id="reqalert"></div>
-    ${state.profile.extra_clock && !OFFICE ? '<div class="card clock section" id="xclock"><div class="muted small">Loading extra hours…</div></div>' : ""}
+    ${state.profile.extra_clock && !OFFICE && !NOCLOCK() ? '<div class="card clock section" id="xclock"><div class="muted small">Loading extra hours…</div></div>' : ""}
     <div class="stack section">
       ${(ann.data ?? []).map((a) => `
         <div class="card">
@@ -407,14 +407,14 @@ async function renderHome(root) {
         ${jobRows(dueSoon) || '<p class="muted small">Nothing due in the next 7 days.</p>'}</div>
     </div>`;
   wireTopbar(root);
-  if (!OFFICE && !RO()) SALARY() ? renderBriefing(root.querySelector("#brief")) : renderClock(root.querySelector("#clock"));
+  if (!OFFICE && !RO() && !NOCLOCK()) SALARY() ? renderBriefing(root.querySelector("#brief")) : renderClock(root.querySelector("#clock"));
   renderTodos(root.querySelector("#todos"));
   renderMessages(root.querySelector("#msgs"));
-  if (state.profile.extra_clock && !OFFICE) renderExtraClock(root.querySelector("#xclock"));
+  if (state.profile.extra_clock && !OFFICE && !NOCLOCK()) renderExtraClock(root.querySelector("#xclock"));
   root.querySelector("#addAnn")?.addEventListener("click", () => editAnnouncement());
   root.querySelectorAll("[data-edit-ann]").forEach((b) => (b.onclick = () => editAnnouncement((ann.data ?? []).find((a) => a.id === b.dataset.editAnn))));
   root.querySelectorAll("[data-job]").forEach((b) => (b.onclick = () => viewJob((jobs.data ?? []).find((j) => j.id === b.dataset.job), () => renderShell())));
-  if (!OFFICE && !RO()) renderMyTimer(root.querySelector("#mytimer"), () => renderShell());
+  if (!OFFICE && !RO() && !NOCLOCK()) renderMyTimer(root.querySelector("#mytimer"), () => renderShell());
   if (myOrders.length) fillMyOrders(root, myOrders, myJobs.length);
   if (can("admin")) sb.from("timecard_requests").select("id", { count: "exact", head: true }).eq("status", "open").then(({ count }) => {
     const el = root.querySelector("#reqalert"); if (!el || !count) return;
@@ -873,6 +873,8 @@ async function renderBriefing(el) {
     ${data.artifact_url ? `<div class="row" style="margin-top:8px"><a class="btn sm" href="${esc(data.artifact_url)}" target="_blank" rel="noopener">Open full brief</a></div>` : ""}`;
 }
 
+// The shared Workshop Computer has no time clock at all.
+const NOCLOCK = () => (state.session?.user?.email || "").toLowerCase() === "workshop@mtblock.com";
 let clockTimer = null;
 async function renderClock(el, preset) {
   const res = preset ?? await fnCall("timeclock", { action: "status" });
