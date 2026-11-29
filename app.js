@@ -380,7 +380,7 @@ async function renderHome(root) {
       <p class="saying">${esc(sayingFor())}</p>
       ${MTNS}
     </section>
-    ${OFFICE || RO() ? "" : `<div class="card accent clock" id="clock"><div class="muted small">Loading time clock…</div></div>
+    ${OFFICE || RO() ? "" : `${SALARY() ? '<div class="card accent brief" id="brief"><div class="muted small">Loading daily briefing…</div></div>' : '<div class="card accent clock" id="clock"><div class="muted small">Loading time clock…</div></div>'}
     <div id="mytimer" class="section"></div>`}
     <div id="todos" class="section"></div>
     <div id="msgs" class="section"></div>
@@ -404,7 +404,7 @@ async function renderHome(root) {
         ${jobRows(dueSoon) || '<p class="muted small">Nothing due in the next 7 days.</p>'}</div>
     </div>`;
   wireTopbar(root);
-  if (!OFFICE && !RO()) renderClock(root.querySelector("#clock"));
+  if (!OFFICE && !RO()) SALARY() ? renderBriefing(root.querySelector("#brief")) : renderClock(root.querySelector("#clock"));
   renderTodos(root.querySelector("#todos"));
   renderMessages(root.querySelector("#msgs"));
   if (state.profile.extra_clock && !OFFICE) renderExtraClock(root.querySelector("#xclock"));
@@ -844,6 +844,21 @@ function laserProgramForm(p = {}, j, done) {
       await sb.from("laser_programs").update({ active: false }).eq("id", p.id); close(); done?.();
     });
   });
+}
+
+// Mitchell is salaried: no time clock. His home card is the Daily Briefing, written each weekday morning by a scheduled task.
+const SALARY = () => state.profile?.role === "owner";
+async function renderBriefing(el) {
+  if (!el) return;
+  const { data, error } = await sb.from("daily_briefings").select("*").order("brief_date", { ascending: false }).limit(1).maybeSingle();
+  if (error) { el.innerHTML = `<div class="muted small">Couldn't load the briefing: ${esc(error.message)}</div>`; return; }
+  if (!data) { el.innerHTML = '<h2 style="margin:0 0 4px">Daily Briefing</h2><p class="small muted" style="margin:0">No briefing yet. The first one lands the next weekday morning at 7:46.</p>'; return; }
+  const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/Denver" });
+  const when = new Date(data.brief_date + "T12:00:00").toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" });
+  el.innerHTML = `<div class="row between"><h2 style="margin:0">Daily Briefing</h2><span class="badge ${data.brief_date === today ? "ok" : ""}">${data.brief_date === today ? "Today" : esc(when)}</span></div>
+    <div class="prose small" style="margin-top:6px">${md(data.summary)}</div>
+    ${data.body_md ? `<details style="margin-top:6px"><summary class="small">Full briefing</summary><div class="prose small">${md(data.body_md)}</div></details>` : ""}
+    ${data.artifact_url ? `<div class="row" style="margin-top:8px"><a class="btn sm" href="${esc(data.artifact_url)}" target="_blank" rel="noopener">Open full brief</a></div>` : ""}`;
 }
 
 let clockTimer = null;
