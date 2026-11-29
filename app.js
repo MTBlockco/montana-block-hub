@@ -428,6 +428,7 @@ async function renderHome(root) {
 // ---------------------------------------------------------------- To-dos (Home)
 // Notes and to-dos left for each other. Only the writer and the person it's for can see it; "Everyone" shows to the whole team.
 let todoShowDone = false;
+const todoOpen = new Set(); // to-dos someone expanded this session
 async function renderTodos(el) {
   if (!el) return;
   await loadProfiles();
@@ -440,12 +441,15 @@ async function renderTodos(el) {
   const done = all.filter((t) => t.done_at).sort((a, b) => new Date(b.done_at) - new Date(a.done_at)).slice(0, 10);
   const who = (id) => (nameOf(id) || "someone").split(" ")[0];
   const due = (t) => t.due_date ? ` <span class="badge ${daysUntil(t.due_date) < 0 ? "bad" : daysUntil(t.due_date) <= 1 ? "warn" : ""}">${daysUntil(t.due_date) === 0 ? "Today" : daysUntil(t.due_date) === 1 ? "Tomorrow" : fmtDate(t.due_date)}</span>` : "";
+  // Collapsed by default: title + due date only. Tap to show the note, who it's from, and Edit.
   const row = (t, mine) => `<div class="todo ${t.done_at ? "done" : ""}" data-todo="${t.id}">
     <button class="todo-chk" data-chk="${t.id}" aria-label="${t.done_at ? "Mark not done" : "Mark done"}">${t.done_at ? "✓" : ""}</button>
-    <div class="todo-body"><div class="todo-title">${esc(t.title)}${t.done_at ? "" : due(t)}</div>
+    <div class="todo-body"><div class="todo-title row between" style="gap:6px"><span>${esc(t.title)}${t.done_at ? "" : due(t)}</span><span class="small muted" aria-hidden="true">${todoOpen.has(t.id) ? "▾" : "▸"}</span></div>
+      <div class="todo-more" ${todoOpen.has(t.id) ? "" : "hidden"}>
       ${t.note ? `<div class="small" style="white-space:pre-wrap">${esc(t.note)}</div>` : ""}
       <div class="small muted">${t.done_at ? `Done by ${esc(who(t.done_by))} ${new Date(t.done_at).toLocaleDateString("en-US", { month: "short", day: "numeric" })}`
-        : mine ? `For ${t.for_everyone ? "everyone" : esc(who(t.assigned_to))}` : t.created_by === me ? (t.for_everyone ? "For everyone · from you" : "Note to self") : `From ${esc(who(t.created_by))}${t.for_everyone ? " · for everyone" : ""}`}</div></div></div>`;
+        : mine ? `For ${t.for_everyone ? "everyone" : esc(who(t.assigned_to))}` : t.created_by === me ? (t.for_everyone ? "For everyone · from you" : "Note to self") : `From ${esc(who(t.created_by))}${t.for_everyone ? " · for everyone" : ""}`}</div>
+      ${RO() ? "" : `<div class="row" style="margin-top:6px"><button class="btn sm" data-edit-todo="${t.id}">Edit</button></div>`}</div></div></div>`;
   el.innerHTML = `<div class="card todos">
     <div class="row between"><h2 style="margin:0">📝 To-Do</h2>${RO() ? "" : '<button class="btn sm primary" id="addtodo">+ Add</button>'}</div>
     ${forMe.length ? `<div class="todo-list">${forMe.map((t) => row(t, false)).join("")}</div>` : '<p class="small muted" style="margin:8px 0 0">Nothing on your list. 👍</p>'}
@@ -464,9 +468,14 @@ async function renderTodos(el) {
     setTimeout(() => renderTodos(el), 350);
   }));
   el.querySelectorAll("[data-todo]").forEach((d) => (d.onclick = () => {
-    const t = all.find((x) => x.id === d.dataset.todo);
-    if (RO()) return;
-    editTodo(t, () => renderTodos(el));
+    const id = d.dataset.todo, more = d.querySelector(".todo-more"), arrow = d.querySelector(".todo-title > span:last-child");
+    const opening = more.hidden;
+    more.hidden = !opening; arrow.textContent = opening ? "▾" : "▸";
+    opening ? todoOpen.add(id) : todoOpen.delete(id);
+  }));
+  el.querySelectorAll("[data-edit-todo]").forEach((b) => (b.onclick = (e) => {
+    e.stopPropagation();
+    editTodo(all.find((x) => x.id === b.dataset.editTodo), () => renderTodos(el));
   }));
   el.querySelectorAll("details.todo-sub").forEach((d) => d.addEventListener("toggle", () => { if (/Recently/.test(d.querySelector("summary").textContent)) todoShowDone = d.open; }));
 }
