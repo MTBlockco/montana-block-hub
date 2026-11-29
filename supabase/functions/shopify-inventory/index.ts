@@ -176,6 +176,35 @@ async function fulfillOrder(service: ReturnType<typeof createClient>, orderId: s
   return { name: o.name, fulfilled, alreadyFulfilled: !fulfilled, jobs: (jobs ?? []).length };
 }
 
+// Orders fulfilled (or cancelled) directly in Shopify: complete the hub jobs still linked to them.
+async function reconcileJobs(service: ReturnType<typeof createClient>, stillOpen?: Set<string>, actorId?: string) {
+  const { data: jobs } = await service.from("jobs").select("id, quantity, shipped_qty, shopify_order_id")
+    .not("shopify_order_id", "is", null).neq("status", "Complete").is("archived_at", null);
+  const ids = [...new Set((jobs ?? []).map((j) => j.shopify_order_id as string))].filter((id) => !stillOpen?.has(id));
+  if (!ids.length) return { checked: 0, completed: 0 };
+  const done: { id: string; name: string; cancelled: boolean }[] = [];
+  for (let i = 0; i < ids.length; i += 50) {
+    const d = await gql(`query($ids: [ID!]!) { nodes(ids: $ids) { ... on Order { id name displayFulfillmentStatus cancelledAt } } }`, { ids: ids.slice(i, i + 50) });
+    for (const o of d.nodes ?? []) if (o && (o.displayFulfillmentStatus === "FULFILLED" || o.cancelledAt)) done.push({ id: o.id, name: o.name, cancelled: !!o.cancelledAt });
+  }
+  if (!done.length) return { checked: ids.length, completed: 0 };
+  // activity_log needs a user: the person who loaded the orders, or the owner for the background check.
+  if (!actorId) actorId = (await service.from("profiles").select("id").eq("role", "owner").limit(1).single()).data?.id;
+  const now = new Date().toISOString();
+  let completed = 0;
+  for (const o of done) {
+    const mine = (jobs ?? []).filter((j) => j.shopify_order_id === o.id);
+    for (const j of mine) {
+      await service.from("jobs").update({ status: "Complete", completed_at: now, shipped_qty: j.shipped_qty ?? (o.cancelled ? 0 : j.quantity) }).eq("id", j.id);
+      completed++;
+    }
+    await service.from("order_assignments").delete().eq("shopify_order_id", o.id);
+    await service.from("activity_log").insert({ user_id: actorId, action: "auto_complete_order", entity: "order",
+      detail: { order: o.name, jobs: mine.length, reason: o.cancelled ? "cancelled in Shopify" : "fulfilled in Shopify" } });
+  }
+  return { checked: ids.length, completed };
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json({ error: "POST only" }, 405);
@@ -201,6 +230,7 @@ Deno.serve(async (req) => {
     if (body.action === "open_orders" && p?.active && ["shop", "lead", "admin", "owner"].includes(p.role)) {
       try {
         let orders = await openOrders();
+        try { await reconcileJobs(service, new Set(orders.map((o) => o.id as string)), user.id); } catch (e) { console.error("reconcile", e); }
         // The shipping-room computer (office@) sees every order; other shop employees see the ones assigned to them.
         if (p.role === "shop" && (user.email ?? "").toLowerCase() !== "office@mtblock.com") {
           const { data: mine } = await service.from("order_assignments").select("shopify_order_id").contains("assignees", [user.id]);
@@ -222,6 +252,7 @@ Deno.serve(async (req) => {
   }
 
   try {
+    if (body.action === "reconcile_jobs") return json({ ok: true, ...(await reconcileJobs(service)) });
     if (body.action === "sync") {
       const result = await sync(service);
       if (userId) await service.from("activity_log").insert({ user_id: userId, action: "sync_shopify", detail: result });
