@@ -41,35 +41,8 @@ Deno.serve(async (req) => {
   if (req.method !== "POST") return json({ error: "POST only" }, 405);
   const caller = await getCaller(req);
   if (caller instanceof Response) return caller;
-  const { service } = caller;
+  const { service, user } = caller;
   const body = await req.json().catch(() => ({}));
-
-  // Shared shop computer: only the Workshop login can punch for someone else, and only ever by pressing a name.
-  // The list returns names and on-the-clock state only; nothing personal.
-  const KIOSK = "workshop@mtblock.com";
-  const isKiosk = (caller.user.email ?? "").toLowerCase() === KIOSK;
-  if (body.action === "kiosk_list") {
-    if (!isKiosk) return json({ error: "Not the shop computer." }, 403);
-    const { data: ppl } = await service.from("profiles").select("id, full_name, role, active, read_only, square_team_member_id").eq("active", true).in("role", ["shop", "lead"]);
-    const { data: auth } = await service.auth.admin.listUsers({ perPage: 200 });
-    const skip = new Set((auth?.users ?? []).filter((u) => /^(workshop|office|guest)@/i.test(u.email ?? "")).map((u) => u.id));
-    const ids = (ppl ?? []).filter((p) => !skip.has(p.id) && !p.read_only).map((p) => p.id);
-    const { data: opens } = await service.from("time_entries").select("user_id").is("clock_out", null).in("user_id", ids);
-    const { data: brks } = await service.from("time_breaks").select("user_id").is("end_at", null).in("user_id", ids);
-    const on = new Set((opens ?? []).map((o) => o.user_id)), br = new Set((brks ?? []).map((o) => o.user_id));
-    const people = (ppl ?? []).filter((p) => ids.includes(p.id)).map((p) => ({ id: p.id, name: p.full_name, on: on.has(p.id), brk: br.has(p.id) }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-    return json({ ok: true, people });
-  }
-  let user = caller.user;
-  if (body.as_user) {
-    if (!isKiosk) return json({ error: "Not allowed." }, 403);
-    const { data: t } = await service.from("profiles").select("id, active, role").eq("id", body.as_user).single();
-    if (!t?.active || !["shop", "lead"].includes(t.role)) return json({ error: "Unknown person." }, 400);
-    user = { ...caller.user, id: t.id };
-  } else if (isKiosk && ["clock_in", "clock_out", "break_start", "break_end", "status"].includes(body.action)) {
-    return json({ error: "Pick your name." }, 400);
-  }
 
   const { data: me } = await service.from("profiles").select("square_team_member_id, read_only").eq("id", user.id).single();
   // Read-only logins (the guest) can look but never punch: nothing reaches Square or the time records.

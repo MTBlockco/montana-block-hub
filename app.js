@@ -243,7 +243,6 @@ async function start() {
   if (profile?.read_only) enableReadOnly();
   if (!profile || !profile.active || profile.role === "pending") return renderPending();
   if (profile.must_change_password) return renderChangePassword(true);
-  if (KIOSK() && !state.kioskTools) return renderKiosk();
   const hash = location.hash.slice(1);
   state.view = VIEWS[hash] && (!VIEWS[hash].show || VIEWS[hash].show()) ? hash : "home";
   renderShell();
@@ -405,7 +404,7 @@ async function renderHome(root) {
         ${jobRows(dueSoon) || '<p class="muted small">Nothing due in the next 7 days.</p>'}</div>
     </div>`;
   wireTopbar(root);
-  if (!OFFICE && !RO() && !KIOSK()) SALARY() ? renderBriefing(root.querySelector("#brief")) : renderClock(root.querySelector("#clock"));
+  if (!OFFICE && !RO()) SALARY() ? renderBriefing(root.querySelector("#brief")) : renderClock(root.querySelector("#clock"));
   renderTodos(root.querySelector("#todos"));
   renderMessages(root.querySelector("#msgs"));
   if (state.profile.extra_clock && !OFFICE) renderExtraClock(root.querySelector("#xclock"));
@@ -871,44 +870,8 @@ async function renderBriefing(el) {
     ${data.artifact_url ? `<div class="row" style="margin-top:8px"><a class="btn sm" href="${esc(data.artifact_url)}" target="_blank" rel="noopener">Open full brief</a></div>` : ""}`;
 }
 
-// Shared shop computer (workshop@mtblock.com): names only. Tap a name to clock in/out or take a break.
-// Nothing personal is shown here: no hours, pay, PTO or schedule.
-const KIOSK = () => (state.session?.user?.email || "").toLowerCase() === "workshop@mtblock.com";
-let kioskTimer = null;
-async function renderKiosk(pick) {
-  clearInterval(kioskTimer);
-  if (pick) return renderKioskPerson(pick);
-  const r = await fnCall("timeclock", { action: "kiosk_list" });
-  if (r.error) { $app.innerHTML = `<div class="auth wood"><div class="card"><div class="error">${esc(r.error)}</div></div></div>`; return; }
-  $app.innerHTML = `<div class="auth wood" style="align-items:flex-start;overflow:auto"><div class="card stack" style="width:min(900px,96vw);margin:auto">
-    <div class="row between"><h2 style="margin:0">Who's clocking?</h2><div class="row" style="gap:6px"><button class="btn sm" id="ktools">Shop tools</button><button class="btn sm" id="kout">Lock</button></div></div>
-    <div class="small muted">Tap your name.</div>
-    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px">
-      ${r.people.map((p) => `<button class="btn" data-p="${p.id}" style="min-height:76px;font-size:1.15rem;border-left:8px solid ${p.brk ? "#c88a00" : p.on ? "var(--ok)" : "transparent"}">${esc(p.name)}<div class="small muted">${p.brk ? "On break" : p.on ? "On the clock" : "Off"}</div></button>`).join("")}
-    </div></div></div>`;
-  $app.querySelectorAll("[data-p]").forEach((b) => (b.onclick = () => renderKioskPerson(r.people.find((p) => p.id === b.dataset.p))));
-  $app.querySelector("#ktools").onclick = () => { state.kioskTools = true; state.view = "home"; renderShell(); };
-  $app.querySelector("#kout").onclick = () => sb.auth.signOut();
-  kioskTimer = setInterval(() => renderKiosk(), 60000);
-}
-async function renderKioskPerson(p) {
-  clearInterval(kioskTimer);
-  $app.innerHTML = `<div class="auth wood"><div class="card stack" style="width:min(520px,94vw)">
-    <h2 style="margin:0;text-align:center">${esc(p.name)}</h2><div class="card clock" id="kclock"><div class="muted small">Loading…</div></div>
-    <button class="btn" id="kback">← Not me / Done</button></div></div>`;
-  const el = $app.querySelector("#kclock");
-  const orig = fnCall;
-  // Reuse the normal clock card, but every call is made on this person's behalf.
-  const call = (name, b) => orig(name, { ...b, as_user: p.id });
-  const doneSoon = () => setTimeout(() => renderKiosk(), 2500);
-  await renderClockWith(el, call, doneSoon);
-  $app.querySelector("#kback").onclick = () => renderKiosk();
-  kioskTimer = setTimeout(() => renderKiosk(), 90000);
-}
-
 let clockTimer = null;
-const renderClock = (el, preset) => renderClockWith(el, fnCall, null, preset);
-async function renderClockWith(el, fnCall, onPunch, preset) {
+async function renderClock(el, preset) {
   const res = preset ?? await fnCall("timeclock", { action: "status" });
   if (res.error) { el.innerHTML = `<div class="small error">${esc(res.error)}</div>`; return; }
   const open = res.open, brk = open ? res.break : null;
@@ -943,24 +906,24 @@ async function renderClockWith(el, fnCall, onPunch, preset) {
     if (open && !confirm(`Clock out now? You've been on ${hm(Date.now() - new Date(open.clock_in))}.`)) return;
     e.target.disabled = true; e.target.textContent = open ? "Clocking out…" : "Clocking in…";
     const r = await fnCall("timeclock", { action: open ? "clock_out" : "clock_in" });
-    if (r.error) { toast(r.error); return renderClockWith(el, fnCall, onPunch); }
+    if (r.error) { toast(r.error); return renderClock(el); }
     toast(r.note || (open ? "Clocked out. Have a good one!" : "Clocked in. Let's build something."));
-    renderClockWith(el, fnCall, onPunch, { open: r.open }); if (onPunch) onPunch();
+    renderClock(el, { open: r.open });
   });
   el.querySelectorAll("[data-brk]").forEach((b) => (b.onclick = async () => {
     const kind = b.dataset.brk;
     el.querySelectorAll("button").forEach((x) => (x.disabled = true));
     const r = await fnCall("timeclock", { action: "break_start", kind });
-    if (r.error) { toast(r.error); return renderClockWith(el, fnCall, onPunch); }
+    if (r.error) { toast(r.error); return renderClock(el); }
     toast(r.note || (kind === "lunch" ? "Enjoy lunch. 30 minutes, see you back." : "Quick break. Back in 5."));
-    renderClockWith(el, fnCall, onPunch, { open: r.open, break: r.break }); if (onPunch) onPunch();
+    renderClock(el, { open: r.open, break: r.break });
   }));
   el.querySelector("#brkend")?.addEventListener("click", async (e) => {
     e.target.disabled = true; e.target.textContent = "Ending…";
     const r = await fnCall("timeclock", { action: "break_end" });
-    if (r.error) { toast(r.error); return renderClockWith(el, fnCall, onPunch); }
+    if (r.error) { toast(r.error); return renderClock(el); }
     toast(r.note || "Welcome back. You're on the clock.");
-    renderClockWith(el, fnCall, onPunch, { open: r.open, break: null }); if (onPunch) onPunch();
+    renderClock(el, { open: r.open, break: null });
   });
 }
 
