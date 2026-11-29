@@ -223,6 +223,9 @@ function go(view) {
   renderShell();
 }
 
+// Lock page zoom (iOS ignores user-scalable): block pinch gestures outside the photo viewer.
+for (const ev of ["gesturestart", "gesturechange"]) document.addEventListener(ev, (e) => { if (!e.target.closest?.(".vstage")) e.preventDefault(); }, { passive: false });
+
 async function boot() {
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
   addEventListener("hashchange", () => { const h = location.hash.slice(1); if (state.profile && VIEWS[h] && h !== state.view) { state.view = h; renderShell(); } });
