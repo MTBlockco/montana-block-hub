@@ -455,6 +455,9 @@ async function renderTodos(el) {
       <div class="todo-more" ${todoOpen.has(t.id) ? "" : "hidden"}>
       ${t.note ? `<div class="small" style="white-space:pre-wrap">${esc(t.note)}</div>` : ""}
       ${safeImg(t.image) ? `<img class="todo-img" data-todo-img="${t.id}" src="${esc(t.image)}" alt="Image" style="display:block;max-width:240px;width:100%;margin-top:6px;border:1px solid var(--line,#ddd);border-radius:8px;cursor:zoom-in">` : ""}
+      ${/^Review Engraving/i.test(t.title) && !t.done_at && !RO() ? `<div class="row wrap" style="gap:8px;margin-top:8px">
+        <button class="btn sm primary" data-approve="${t.id}">✓ Approve</button>
+        <button class="btn sm" data-changes="${t.id}">Request changes</button></div>` : ""}
       <div class="small muted">${t.done_at ? `Done by ${esc(who(t.done_by))} ${new Date(t.done_at).toLocaleDateString("en-US", { month: "short", day: "numeric" })}`
         : mine ? `For ${t.for_everyone ? "everyone" : esc(who(t.assigned_to))}` : t.created_by === me ? (t.for_everyone ? "For everyone · from you" : "Note to self") : `From ${esc(who(t.created_by))}${t.for_everyone ? " · for everyone" : ""}`}</div>
       ${RO() ? "" : `<div class="row" style="margin-top:6px"><button class="btn sm" data-edit-todo="${t.id}">Edit</button></div>`}</div></div></div>`;
@@ -480,6 +483,26 @@ async function renderTodos(el) {
     const opening = more.hidden;
     more.hidden = !opening; arrow.textContent = opening ? "▾" : "▸";
     opening ? todoOpen.add(id) : todoOpen.delete(id);
+  }));
+  // Engraving review: Approve = check the to-do (Claude then emails the proof to the customer);
+  // Request changes = add a "CHANGES:" line and leave it open (Claude revises and sends a new review).
+  el.querySelectorAll("[data-approve]").forEach((b) => (b.onclick = async (e) => {
+    e.stopPropagation();
+    const t = all.find((x) => x.id === b.dataset.approve);
+    if (!confirm(`Approve ${t.title.replace(/^Review Engraving – /, "")}? The proof will be emailed to the customer.`)) return;
+    const { error } = await sb.from("todos").update({ done_at: new Date().toISOString(), done_by: me }).eq("id", t.id);
+    if (error) return toast(error.message);
+    log("todo_done", "todo", t.id, { title: t.title, via: "approve" }); toast("Approved"); renderTodos(el);
+  }));
+  el.querySelectorAll("[data-changes]").forEach((b) => (b.onclick = async (e) => {
+    e.stopPropagation();
+    const t = all.find((x) => x.id === b.dataset.changes);
+    const what = prompt("What should change? (e.g. make it 3\" wide, move to the top right)");
+    if (!what || !what.trim()) return;
+    const note = (t.note ? t.note + "\n" : "") + "CHANGES: " + what.trim();
+    const { error } = await sb.from("todos").update({ note }).eq("id", t.id);
+    if (error) return toast(error.message);
+    toast("Changes sent to Claude"); renderTodos(el);
   }));
   el.querySelectorAll("[data-todo-img]").forEach((im) => (im.onclick = (e) => {
     e.stopPropagation();

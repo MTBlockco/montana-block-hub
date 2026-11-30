@@ -32,9 +32,11 @@ async function gql(token: string, query: string, variables: Record<string, unkno
 
 type Attr = { key: string; value: string | null };
 const yes = (v: string | null) => /^(yes|true|1)$/i.test((v ?? "").trim());
+// Any engraving/personalization field with a real value counts (e.g. "Yes", "Yes. Please place…", or the text itself like "Burns").
+const realValue = (v: string | null) => !!v && !/^\s*(no|none|n\/a|not selected|false|0)\s*$/i.test(v);
 const isEngravingLine = (title: string, attrs: Attr[]) =>
   /engrav/i.test(title) ||
-  attrs.some((a) => /engrav/i.test(a.key) && (yes(a.value) || (/file|logo|text/i.test(a.key) && !!a.value && !/not selected|^no$/i.test(a.value))));
+  attrs.some((a) => /engrav|personaliz/i.test(a.key) && (yes(a.value) || realValue(a.value)));
 
 Deno.serve(async (req) => {
   if (req.method !== "POST") return json({ error: "POST only" }, 405);
@@ -51,8 +53,10 @@ Deno.serve(async (req) => {
       await service.from("app_settings").insert({ key: "engraving_todos_since", value: now });
       since = { value: now };
     }
-    // Look back 4 days from now, but never before the start marker. (To-dos are de-duplicated by title.)
-    const floor = new Date(Math.max(Date.parse(since.value), Date.now() - 4 * 86400000)).toISOString();
+    // Every OPEN order placed since the start marker is checked on every run — no rolling window, so an
+    // order can never age out before it gets a to-do. Open orders tagged ENGRAVE since Nov 15 (not ON HOLD)
+    // are checked too, even if placed before the marker. (To-dos are de-duplicated by title.)
+    const floor = new Date(Date.parse(since.value)).toISOString();
 
     const { data: owner } = await service.from("profiles").select("id").eq("role", "owner").eq("active", true).limit(1).single();
     if (!owner) throw new Error("No owner profile found");
@@ -60,17 +64,24 @@ Deno.serve(async (req) => {
     const token = await shopifyToken();
     const data = await gql(token, `query($q: String!) {
       orders(first: 100, sortKey: CREATED_AT, reverse: true, query: $q) {
-        nodes { id name createdAt cancelledAt note
+        nodes { id name createdAt cancelledAt note tags displayFulfillmentStatus
           shippingAddress { name company } billingAddress { name company }
           lineItems(first: 50) { nodes { title variantTitle quantity customAttributes { key value } } } } } }`,
-      { q: `created_at:>='${floor}'` });
+      { q: `status:open created_at:>='${floor}'` });
+    const tagged = await gql(token, `query { orders(first: 100, sortKey: CREATED_AT, reverse: true, query: "status:open tag:ENGRAVE created_at:>=2026-11-15 -tag:'ON HOLD'") {
+        nodes { id name createdAt cancelledAt note tags displayFulfillmentStatus
+          shippingAddress { name company } billingAddress { name company }
+          lineItems(first: 50) { nodes { title variantTitle quantity customAttributes { key value } } } } } }`);
+    const seen = new Set<string>();
+    const orders = [...data.orders.nodes, ...tagged.orders.nodes].filter((o) => !seen.has(o.id) && seen.add(o.id));
 
     let created = 0;
-    for (const o of data.orders.nodes) {
-      if (o.cancelledAt) continue;
+    for (const o of orders) {
+      if (o.cancelledAt || o.displayFulfillmentStatus === "FULFILLED") continue;
       const lines = o.lineItems.nodes as { title: string; variantTitle: string | null; quantity: number; customAttributes: Attr[] }[];
       const engraved = lines.filter((l) => isEngravingLine(l.title, l.customAttributes ?? []));
-      if (!engraved.length) continue;
+      const taggedEngrave = (o.tags ?? []).some((t: string) => /^engrave$/i.test(t.trim()));
+      if (!engraved.length && !taggedEngrave) continue;
 
       const title = `Program engraving – Order ${o.name}`;
       const { data: existing } = await service.from("todos").select("id").eq("title", title).limit(1);
@@ -99,7 +110,7 @@ Deno.serve(async (req) => {
       created++;
       await service.from("activity_log").insert({ user_id: owner.id, action: "engraving_todo", entity: "todo", detail: { order: o.name } });
     }
-    return json({ ok: true, checked: data.orders.nodes.length, created, since: floor });
+    return json({ ok: true, checked: orders.length, created, since: floor });
   } catch (e) {
     console.error(e);
     return json({ error: (e as Error).message }, 502);
