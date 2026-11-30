@@ -401,9 +401,9 @@ async function renderHome(root) {
     </div>
 
     <div class="grid2 section">
-      <div class="card"><div class="row between"><h2>${OFFICE ? "Active jobs" : "My jobs"}</h2><span class="badge" id="myjobcount">${myJobs.length + myOrders.length}</span></div>
+      ${NOCLOCK() ? '<div class="card" id="byperson"><h2>Jobs by person</h2><p class="muted small">Loading…</p></div>' : `<div class="card"><div class="row between"><h2>${OFFICE ? "Active jobs" : "My jobs"}</h2><span class="badge" id="myjobcount">${myJobs.length + myOrders.length}</span></div>
         <div id="myorders">${orderRows(myOrders)}</div>
-        ${jobRows(myJobs) || (myOrders.length ? "" : `<p class="muted small" id="nomine">${OFFICE ? "No active jobs." : "Nothing assigned to you."}</p>`)}</div>
+        ${jobRows(myJobs) || (myOrders.length ? "" : `<p class="muted small" id="nomine">${OFFICE ? "No active jobs." : "Nothing assigned to you."}</p>`)}</div>`}
       <div class="card"><div class="row between"><h2>Due this week</h2><span class="badge ${dueSoon.some((j) => daysUntil(j.due_date) < 0) ? "bad" : ""}">${dueSoon.length}</span></div>
         ${jobRows(dueSoon) || '<p class="muted small">Nothing due in the next 7 days.</p>'}</div>
     </div>`;
@@ -416,7 +416,8 @@ async function renderHome(root) {
   root.querySelectorAll("[data-edit-ann]").forEach((b) => (b.onclick = () => editAnnouncement((ann.data ?? []).find((a) => a.id === b.dataset.editAnn))));
   root.querySelectorAll("[data-job]").forEach((b) => (b.onclick = () => viewJob((jobs.data ?? []).find((j) => j.id === b.dataset.job), () => renderShell())));
   if (!OFFICE && !RO() && !NOCLOCK()) renderMyTimer(root.querySelector("#mytimer"), () => renderShell());
-  if (myOrders.length) fillMyOrders(root, myOrders, myJobs.length);
+  if (NOCLOCK()) fillByPerson(root, jobs.data ?? []);
+  else if (myOrders.length) fillMyOrders(root, myOrders, myJobs.length);
   if (can("admin")) sb.from("timecard_requests").select("id", { count: "exact", head: true }).eq("status", "open").then(({ count }) => {
     const el = root.querySelector("#reqalert"); if (!el || !count) return;
     el.innerHTML = `<div class="card section row between" style="cursor:pointer" id="goreq"><span>🕑 <strong>${count}</strong> time card edit request${count > 1 ? "s" : ""} waiting</span><span class="badge warn">Review</span></div>`;
@@ -1716,6 +1717,38 @@ function orderRows(list, open) {
       ${o ? `<div class="small">${o.lines.map((l) => `${l.qty} × ${esc(l.title)}`).join(", ")}</div>` : ""}</div>`;
   }).join("")}</div>`;
 }
+
+// Shared Workshop Computer: everyone's assigned jobs and orders in one place, grouped by person.
+async function fillByPerson(root, jobs) {
+  const el = root.querySelector("#byperson"); if (!el) return;
+  const [steps, asg, ord] = await Promise.all([
+    sb.from("job_steps").select("job_id, name, assignees").in("job_id", jobs.map((j) => j.id)),
+    sb.from("order_assignments").select("*"),
+    loadOpenOrders()]);
+  const people = {};
+  const slot = (id) => (people[id] ??= { jobs: {}, orders: [] });
+  const jobById = Object.fromEntries(jobs.map((j) => [j.id, j]));
+  (steps.data ?? []).forEach((st) => (st.assignees ?? []).forEach((pid) => { if (jobById[st.job_id]) (slot(pid).jobs[st.job_id] ??= []).push(st.name); }));
+  const orders = ord.orders ?? [];
+  (asg.data ?? []).forEach((a) => { if (orders.some((o) => o.id === a.shopify_order_id)) (a.assignees ?? []).forEach((pid) => slot(pid).orders.push(a)); });
+  const names = Object.keys(people).sort((a, b) => (nameOf(a) || "~").localeCompare(nameOf(b) || "~"));
+  const count = names.reduce((n, id) => n + Object.keys(people[id].jobs).length + people[id].orders.length, 0);
+  el.innerHTML = `<div class="row between"><h2>Jobs by person</h2><span class="badge">${count}</span></div>` + (names.map((id) => {
+    const p = people[id];
+    const jr = Object.entries(p.jobs).map(([jid, st]) => { const j = jobById[jid]; const d = j.due_date ? daysUntil(j.due_date) : null;
+      return `<div class="item" data-job="${j.id}"><div class="row between"><span class="title">${esc(j.title)}</span><span class="badge">${j.quantity ?? 1} pc</span></div>
+        <div class="small">🛠 ${[...new Set(st)].map(esc).join(", ")}</div>
+        <div class="small muted">${esc(j.customer ?? "")}${j.due_date ? ` · <span class="badge ${d < 0 ? "bad" : d <= 2 ? "warn" : ""}">Due ${fmtDate(j.due_date)}</span>` : ""}${j.priority === "Rush" ? ' · <span class="badge bad">Rush</span>' : ""}</div></div>`; }).join("");
+    return `<h3 style="margin:14px 0 4px">${esc(nameOf(id) || "Someone")}</h3>${jr ? `<div class="list">${jr}</div>` : ""}${orderRows(p.orders, orders)}`;
+  }).join("") || '<p class="muted small">No jobs are assigned to anyone right now.</p>');
+  el.querySelectorAll("[data-job]").forEach((b) => (b.onclick = () => viewJob(jobById[b.dataset.job], () => renderShell())));
+  orders.forEach((o) => o.lines.forEach((l) => { const it = matchStock(l, ord.inv, o.wholesale); l._stock = it ? Number(it.quantity) : null; }));
+  el.querySelectorAll("[data-myorder]").forEach((b) => (b.onclick = () => {
+    const o = orders.find((x) => x.id === b.dataset.myorder);
+    viewOrder(o, ord.assign[o.id], o.wholesale, () => { state.cache.openOrders = null; renderShell(); });
+  }));
+}
+
 async function fillMyOrders(root, mine, jobCount) {
   const { error, orders, inv, assign } = await loadOpenOrders();
   const el = root.querySelector("#myorders"); if (!el || error) return;
