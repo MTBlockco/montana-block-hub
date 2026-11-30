@@ -1156,6 +1156,17 @@ async function renderOpenOrders(root, chips, wholesale, force) {
     need[key].ordered += Number(l.qty); need[key].orders.add(o.name);
     l._stock = item ? Number(item.quantity) : null;
   }));
+  // Only orders we can't ship yet: hide orders already marked Ready to ship, and orders whose items are all on the shelf.
+  // Stock is handed out oldest order first, so two orders can't both claim the same last piece.
+  const left = {};
+  const canShip = new Set();
+  [...list].sort((a, b) => new Date(a.created_at) - new Date(b.created_at)).forEach((o) => {
+    const keys = o.lines.map((l) => { const it = matchStock(l, inv, wholesale); return it ? it.id : null; });
+    const ok = o.lines.every((l, i) => keys[i] && (left[keys[i]] ??= Math.max(0, Number(inv.find((x) => x.id === keys[i]).quantity))) >= Number(l.qty));
+    if (ok) { o.lines.forEach((l, i) => (left[keys[i]] -= Number(l.qty))); canShip.add(o.id); }
+  });
+  const shown = list.filter((o) => assign[o.id]?.status !== "Ready to ship" && !canShip.has(o.id));
+  const hiddenN = list.length - shown.length;
   // Wholesale keeps 10 of each on the shelf: restock items under 10 even with no open orders.
   if (wholesale) inv.filter((i) => i.source === "wholesale" && wholesaleMin(i) > 0 && !need[i.id] && Number(i.quantity) < wholesaleMin(i))
     .forEach((i) => (need[i.id] = { name: i.name, ordered: 0, stock: Number(i.quantity), orders: new Set(), min: wholesaleMin(i) }));
@@ -1165,9 +1176,9 @@ async function renderOpenOrders(root, chips, wholesale, force) {
   const stockRows = wholesale ? [] : sortRows(inv.filter((i) => i.source === "shopify" && i.on_website === true && isWoodProduct(i) && websiteMin(i) > 0 && Number(i.quantity) < websiteMin(i))
     .map((i) => ({ name: i.name, ordered: 0, stock: Number(i.quantity), orders: new Set(), min: websiteMin(i), short: websiteMin(i) - Math.max(0, Number(i.quantity)) })));
   const lists = wholesale
-    ? [{ key: "wh", title: "Wholesale", rows: orderRows, orders: list, cols: "orders",
+    ? [{ key: "wh", title: "Wholesale", rows: orderRows, orders: shown, cols: "orders",
         desc: `Open wholesale orders <strong>plus</strong> getting each wholesale item back to ${WHOLESALE_MIN} on the shelf.`, empty: "Nothing to build. Every wholesale item is at 10 or more and no orders are waiting. 🎉" }]
-    : [{ key: "so", title: "Shopify Orders", rows: orderRows, orders: list, cols: "orders",
+    : [{ key: "so", title: "Shopify Orders", rows: orderRows, orders: shown, cols: "orders",
         desc: "Only what's on open website orders, compared to what's on the shelf.", empty: "No open website orders. 🎉" },
        { key: "ws", title: "Website Stock", rows: stockRows, orders: [], cols: "stock",
         desc: `Website products under ${WEBSITE_MIN} available. Build gets each one back to ${WEBSITE_MIN}. Only what's for sale on mtblock.com: wood products, no oils, wax or merch, no orders. Random pattern pieces are on the Wholesale list.`, empty: `Every website product has ${WEBSITE_MIN} or more. 🎉` }];
@@ -1192,8 +1203,9 @@ async function renderOpenOrders(root, chips, wholesale, force) {
     ${topbar("Jobs", '<button class="btn sm" id="refresh">Refresh</button>')}
     ${chips}
     ${lists.map(buildCard).join("")}
-    <h3 class="section" style="margin-bottom:4px">Open ${wholesale ? "wholesale" : "website"} orders</h3>
-    <div class="list">${list.map((o) => {
+    <h3 class="section" style="margin-bottom:4px">Orders waiting on stock</h3>
+    ${hiddenN ? `<div class="small muted" style="margin-bottom:6px">${hiddenN} order${hiddenN === 1 ? "" : "s"} hidden: in stock or ready to ship.</div>` : ""}
+    <div class="list">${shown.map((o) => {
       const d = age(o.created_at);
       const a = assign[o.id], who = (a?.assignees ?? []).map(nameOf).filter(Boolean);
       return `<div class="item" data-order="${esc(o.id)}">
@@ -1205,10 +1217,10 @@ async function renderOpenOrders(root, chips, wholesale, force) {
           <span class="muted">${l._stock == null ? "" : l._stock >= l.qty ? "✓ on shelf" : `${Math.max(0, l._stock)} on shelf`}</span></div>`).join("")}
         ${o.note ? `<div class="small muted" style="margin-top:4px;white-space:pre-wrap">📝 ${esc(o.note)}</div>` : ""}
       </div>`;
-    }).join("") || `<div class="empty">${can("lead") ? "Nothing waiting to ship." : "No orders assigned to you right now."}</div>`}</div>`;
+    }).join("") || `<div class="empty">${list.length ? "Everything open is in stock or ready to ship. 🎉" : "No open orders."}</div>`}</div>`;
   wireTopbar(root); wire();
   const reload = () => { state.cache.openOrders = null; renderOpenOrders(root, chips, wholesale, true); };
-  root.querySelectorAll("[data-order]").forEach((el) => (el.onclick = () => viewOrder(list.find((o) => o.id === el.dataset.order), assign[el.dataset.order], wholesale, reload)));
+  root.querySelectorAll("[data-order]").forEach((el) => (el.onclick = () => viewOrder(shown.find((o) => o.id === el.dataset.order), assign[el.dataset.order], wholesale, reload)));
   const L = (k) => lists.find((x) => x.key === k);
   root.querySelectorAll("[data-print]").forEach((b) => (b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); const x = L(b.dataset.print); printBuildList(x, assign); }));
   root.querySelectorAll("[data-build]").forEach((b) => (b.onclick = () => {
