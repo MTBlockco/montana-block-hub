@@ -433,6 +433,8 @@ async function renderHome(root) {
 // ---------------------------------------------------------------- To-dos (Home)
 // Notes and to-dos left for each other. Only the writer and the person it's for can see it; "Everyone" shows to the whole team.
 let todoShowDone = false;
+// To-do images: only inline data: images (written by the engraving automation) or https links.
+const safeImg = (u) => typeof u === "string" && (/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+\/=]+$/.test(u) || /^https:\/\//.test(u));
 const todoOpen = new Set(); // to-dos someone expanded this session
 async function renderTodos(el) {
   if (!el) return;
@@ -452,6 +454,7 @@ async function renderTodos(el) {
     <div class="todo-body"><div class="todo-title row between" style="gap:6px"><span>${esc(t.title)}${t.done_at ? "" : due(t)}</span><span class="small muted" aria-hidden="true">${todoOpen.has(t.id) ? "▾" : "▸"}</span></div>
       <div class="todo-more" ${todoOpen.has(t.id) ? "" : "hidden"}>
       ${t.note ? `<div class="small" style="white-space:pre-wrap">${esc(t.note)}</div>` : ""}
+      ${safeImg(t.image) ? `<img class="todo-img" data-todo-img="${t.id}" src="${esc(t.image)}" alt="Image" style="display:block;max-width:240px;width:100%;margin-top:6px;border:1px solid var(--line,#ddd);border-radius:8px;cursor:zoom-in">` : ""}
       <div class="small muted">${t.done_at ? `Done by ${esc(who(t.done_by))} ${new Date(t.done_at).toLocaleDateString("en-US", { month: "short", day: "numeric" })}`
         : mine ? `For ${t.for_everyone ? "everyone" : esc(who(t.assigned_to))}` : t.created_by === me ? (t.for_everyone ? "For everyone · from you" : "Note to self") : `From ${esc(who(t.created_by))}${t.for_everyone ? " · for everyone" : ""}`}</div>
       ${RO() ? "" : `<div class="row" style="margin-top:6px"><button class="btn sm" data-edit-todo="${t.id}">Edit</button></div>`}</div></div></div>`;
@@ -477,6 +480,10 @@ async function renderTodos(el) {
     const opening = more.hidden;
     more.hidden = !opening; arrow.textContent = opening ? "▾" : "▸";
     opening ? todoOpen.add(id) : todoOpen.delete(id);
+  }));
+  el.querySelectorAll("[data-todo-img]").forEach((im) => (im.onclick = (e) => {
+    e.stopPropagation();
+    sheet(`<div class="stack"><img src="${esc(im.src)}" alt="Image" style="width:100%;border-radius:8px"><button type="button" class="btn" data-close>Close</button></div>`, () => {});
   }));
   el.querySelectorAll("[data-edit-todo]").forEach((b) => (b.onclick = (e) => {
     e.stopPropagation();
