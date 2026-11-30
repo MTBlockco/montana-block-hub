@@ -210,7 +210,7 @@ const VIEWS = {
   jobs: { label: "Jobs", icon: I.jobs, render: renderJobs },
   inventory: { label: "Products", icon: I.inv, render: renderInventory },
   supplies: { label: "Supplies", icon: I.box, render: renderSupplies },
-  materials: { label: "Lumber", icon: I.lumber, render: renderMaterialsView, show: () => canMaterials() },
+  materials: { label: "Lumber", icon: I.lumber, render: renderMaterialsView, show: () => false },
   sops: { label: "SOPs", icon: I.sop, render: renderSops },
   ask: { label: "Ask", icon: I.ask, render: renderAsk },
   email: { label: "Email", icon: I.mail, render: (root) => renderEmailTab(root, { sb, esc, toast, state, topbar, wireTopbar }), show: () => can("admin") && !RO(), noTab: true },
@@ -218,6 +218,7 @@ const VIEWS = {
 };
 
 function go(view) {
+  if (view === "materials") { state.sopTab = "lumber"; view = "sops"; }
   state.view = view;
   history.replaceState(null, "", "#" + view);
   renderShell();
@@ -1505,11 +1506,13 @@ function bfLines(needs, prices) {
 }
 
 // Lumber / materials ordering lives on its own bottom tab: admins and Nate Lyman only.
-async function renderMaterialsView(root) {
+async function renderMaterialsView(root, chips = root._chips ?? "") {
+  root._chips = chips;
   if (!canMaterials()) { root.innerHTML = '<div class="empty">Not available.</div>'; return; }
   const { data: jobs } = await sb.from("jobs").select("*").order("due_date", { ascending: true, nullsFirst: false }).order("created_at");
   await loadProfiles();
-  return renderMaterials(root, "", jobs ?? []);
+  await renderMaterials(root, chips, jobs ?? []);
+  if (chips) wireSopTabs(root);
 }
 async function renderMaterials(root, chips, allJobs) {
   const { prods, recipe, ord, prices } = await loadMaterialData();
@@ -2961,7 +2964,21 @@ async function editVendor(v = {}, done) {
 
 // ---------------------------------------------------------------- SOPs
 let sopQ = "";
+function sopTabs(active) {
+  const t = [["procedures", "Procedures"], ["maintenance", "Maintenance"], ...(canMaterials() ? [["lumber", "Lumber"]] : [])];
+  return `<div class="seg" id="sopseg" style="margin-bottom:10px">${t.map(([k, l]) => `<button data-sopt="${k}" class="${active === k ? "active" : ""}">${l}</button>`).join("")}</div>`;
+}
+function wireSopTabs(root) {
+  root.querySelectorAll("[data-sopt]").forEach((b) => (b.onclick = () => { state.sopTab = b.dataset.sopt; renderSops(root); }));
+}
 async function renderSops(root) {
+  let tab = state.sopTab ?? "procedures";
+  if (tab === "lumber" && !canMaterials()) tab = state.sopTab = "procedures";
+  if (tab === "lumber") { await renderMaterialsView(root, sopTabs("lumber")); wireSopTabs(root); return; }
+  if (tab === "maintenance") return renderMaintenance(root);
+  return renderProcedures(root);
+}
+async function renderProcedures(root) {
   const { data: sops } = await sb.from("sops").select("*").order("category").order("title");
   const q = sopQ.toLowerCase();
   const list = (sops ?? []).filter((s) => !q || (s.title + " " + s.category + " " + s.body).toLowerCase().includes(q));
@@ -2969,17 +2986,148 @@ async function renderSops(root) {
   list.forEach((s) => (groups[s.category] ??= []).push(s));
   root.innerHTML = `
     ${topbar("SOPs", isOwner() ? '<button class="btn sm primary" id="new">+ SOP</button>' : "")}
+    ${sopTabs("procedures")}
     <input id="q" placeholder="Search procedures…" value="${esc(sopQ)}" style="margin-bottom:6px">
     ${Object.entries(groups).map(([cat, items]) => `
       <h2 class="section">${esc(cat)}</h2>
       <div class="list">${items.map((s) => `<div class="item" data-sop="${s.id}"><div class="title">${esc(s.title)}</div>
         <div class="small muted">Updated ${fmtDate(s.updated_at)}${(s.photos ?? []).length ? ` · 📷 ${s.photos.length}` : ""}${s.min_role !== "shop" ? ` · ${ROLE_LABEL[s.min_role]}s+` : ""}</div></div>`).join("")}</div>`).join("")
       || '<div class="empty">No SOPs yet.</div>'}`;
-  wireTopbar(root);
+  wireTopbar(root); wireSopTabs(root);
   const qEl = root.querySelector("#q");
-  qEl.oninput = () => { sopQ = qEl.value; clearTimeout(qEl._t); qEl._t = setTimeout(() => renderSops(root).then(() => { const n = root.querySelector("#q"); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }), 250); };
+  qEl.oninput = () => { sopQ = qEl.value; clearTimeout(qEl._t); qEl._t = setTimeout(() => renderProcedures(root).then(() => { const n = root.querySelector("#q"); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }), 250); };
   root.querySelector("#new")?.addEventListener("click", () => editSop());
   root.querySelectorAll("[data-sop]").forEach((b) => (b.onclick = () => viewSop(sops.find((s) => s.id === b.dataset.sop))));
+}
+
+
+// ---------------------------------------------------------------- Machine maintenance (SOPs > Maintenance)
+const DAY = 864e5;
+function taskDue(t) {
+  const base = new Date(t.last_done_at ?? t.created_at).getTime();
+  const due = base + t.interval_days * DAY;
+  const days = Math.ceil((due - Date.now()) / DAY);
+  return { due, days, state: days < 0 ? "over" : days <= 7 ? "soon" : "ok", never: !t.last_done_at };
+}
+const dueLabel = (d) => d.days < 0 ? `${-d.days} day${d.days === -1 ? "" : "s"} overdue` : d.days === 0 ? "Due today" : `Due in ${d.days} day${d.days === 1 ? "" : "s"}`;
+const dueBadge = (d) => `<span class="badge ${d.state === "over" ? "bad" : d.state === "soon" ? "warn" : ""}">${dueLabel(d)}</span>`;
+const everyLabel = (n) => n % 365 === 0 ? `Every ${n / 365 === 1 ? "year" : n / 365 + " years"}` : n % 30 === 0 ? `Every ${n / 30 === 1 ? "month" : n / 30 + " months"}` : n % 7 === 0 ? `Every ${n / 7 === 1 ? "week" : n / 7 + " weeks"}` : `Every ${n} day${n === 1 ? "" : "s"}`;
+const canMaint = () => can("lead") && !RO();
+
+async function loadMaint() {
+  const [m, t] = await Promise.all([sb.from("machines").select("*").order("name"), sb.from("maintenance_tasks").select("*").order("title")]);
+  return { machines: m.data ?? [], tasks: t.data ?? [], error: m.error || t.error };
+}
+
+async function renderMaintenance(root) {
+  const { machines, tasks, error } = await loadMaint();
+  await loadProfiles();
+  const rows = machines.map((m) => {
+    const ts = tasks.filter((t) => t.machine_id === m.id).map((t) => ({ t, d: taskDue(t) }));
+    const worst = ts.reduce((a, x) => Math.min(a, x.d.days), Infinity);
+    return { m, ts, over: ts.filter((x) => x.d.state === "over").length, soon: ts.filter((x) => x.d.state === "soon").length, worst };
+  }).sort((a, b) => a.worst - b.worst || a.m.name.localeCompare(b.m.name));
+  const totalOver = rows.reduce((a, r) => a + r.over, 0);
+  root.innerHTML = `
+    ${topbar("Maintenance", canMaint() ? '<button class="btn sm primary" id="newm">+ Machine</button>' : "")}
+    ${sopTabs("maintenance")}
+    ${error ? `<div class="error small">${esc(error.message)}</div>` : ""}
+    ${totalOver ? `<div class="card accent small" style="margin-bottom:10px"><b>${totalOver} task${totalOver === 1 ? "" : "s"} overdue</b></div>` : ""}
+    <div class="list">${rows.map((r) => `<div class="item" data-m="${r.m.id}"><div class="row between"><div class="title">${esc(r.m.name)}</div>
+        ${r.over ? `<span class="badge bad">${r.over} overdue</span>` : r.soon ? `<span class="badge warn">${r.soon} due soon</span>` : r.ts.length ? '<span class="badge">On track</span>' : ""}</div>
+      <div class="small muted">${esc(r.m.make_model || "")}${r.m.make_model && r.ts.length ? " · " : ""}${r.ts.length ? `${r.ts.length} task${r.ts.length === 1 ? "" : "s"}` : r.m.make_model ? "" : "No tasks yet"}</div></div>`).join("")
+      || `<div class="empty">No machines yet.${canMaint() ? " Tap + Machine to add the first one." : ""}</div>`}</div>`;
+  wireTopbar(root); wireSopTabs(root);
+  root.querySelector("#newm")?.addEventListener("click", () => editMachine({}, () => renderMaintenance(root)));
+  root.querySelectorAll("[data-m]").forEach((b) => (b.onclick = () => viewMachine(machines.find((m) => m.id === b.dataset.m), () => renderMaintenance(root))));
+}
+
+async function viewMachine(m, refresh) {
+  let close;
+  const draw = async (box) => {
+    const [{ data: tasks }, { data: hist }] = await Promise.all([
+      sb.from("maintenance_tasks").select("*").eq("machine_id", m.id).order("title"),
+      sb.from("maintenance_log").select("*").eq("machine_id", m.id).order("done_at", { ascending: false }).limit(25)]);
+    const ts = (tasks ?? []).map((t) => ({ t, d: taskDue(t) })).sort((a, b) => a.d.days - b.d.days);
+    box.innerHTML = `
+      <div class="row between"><h1 style="margin:0">${esc(m.name)}</h1><span class="row" style="gap:6px">${canMaint() ? '<button class="btn sm" id="medit">✎ Edit</button>' : ""}<button class="btn sm" data-close>Close</button></span></div>
+      ${m.make_model ? `<div class="small muted">${esc(m.make_model)}</div>` : ""}
+      ${m.notes ? `<div class="prose small" style="margin-top:6px">${md(m.notes)}</div>` : ""}
+      <div class="row between" style="margin-top:14px"><h2 class="section" style="margin:0">Scheduled maintenance</h2>${canMaint() ? '<button class="btn sm" id="newt">+ Task</button>' : ""}</div>
+      ${ts.map(({ t, d }) => `<div class="card" style="margin-top:8px">
+        <div class="row between"><div class="title"><b>${esc(t.title)}</b></div>${dueBadge(d)}</div>
+        <div class="small muted">${everyLabel(t.interval_days)} · ${t.last_done_at ? "Last done " + fmtDate(t.last_done_at.slice(0, 10)) : "Never logged"} · next ${fmtDate(new Date(d.due).toLocaleDateString("en-CA", { timeZone: "America/Denver" }))}</div>
+        ${t.instructions ? `<details style="margin-top:6px"><summary class="small">How to do it</summary><div class="prose small">${md(t.instructions)}</div></details>` : ""}
+        <div class="row" style="margin-top:8px;gap:6px">${RO() ? "" : `<button class="btn sm primary" data-done="${t.id}">✓ Mark done</button>`}${canMaint() ? `<button class="btn sm" data-tedit="${t.id}">✎</button>` : ""}</div></div>`).join("")
+        || '<p class="muted small">No tasks yet.</p>'}
+      <h2 class="section">Maintenance log</h2>
+      ${(hist ?? []).map((h) => `<div class="small" style="padding:6px 0;border-bottom:1px solid var(--line, #0002)"><b>${esc(h.task_title)}</b> · ${fmtDate(new Date(h.done_at).toLocaleDateString("en-CA", { timeZone: "America/Denver" }))}${nameOf(h.done_by) ? " · " + esc(nameOf(h.done_by)) : ""}${h.notes ? `<div class="muted">${esc(h.notes)}</div>` : ""}</div>`).join("")
+        || '<p class="muted small">Nothing logged yet.</p>'}`;
+    box.querySelector("#medit")?.addEventListener("click", () => { close(); editMachine(m, refresh); });
+    box.querySelector("#newt")?.addEventListener("click", () => editMaintTask({ machine_id: m.id }, () => draw(box)));
+    box.querySelectorAll("[data-tedit]").forEach((b) => (b.onclick = () => editMaintTask(tasks.find((t) => t.id === b.dataset.tedit), () => draw(box))));
+    box.querySelectorAll("[data-done]").forEach((b) => (b.onclick = async () => {
+      const t = tasks.find((x) => x.id === b.dataset.done);
+      const note = prompt(`Mark "${t.title}" done on ${m.name}.\nAnything to note? (optional)`, "");
+      if (note === null) return;
+      b.disabled = true;
+      const { error } = await sb.from("maintenance_log").insert({ machine_id: m.id, task_id: t.id, task_title: t.title, notes: note.trim() || null });
+      if (error) { b.disabled = false; return toast(error.message); }
+      log("maintenance_done", "machine", m.id, { task: t.title });
+      toast("Logged. Nice work."); await draw(box); refresh?.();
+    }));
+  };
+  close = sheet('<div id="mbox"><div class="empty">Loading…</div></div>', (root) => { draw(root.querySelector("#mbox")); });
+}
+
+function editMachine(m, refresh) {
+  sheet(`<form class="stack" id="f"><h2>${m.id ? "Edit machine" : "New machine"}</h2>
+    <div><label>Name</label><input name="name" value="${esc(m.name)}" placeholder="e.g. Table saw" required></div>
+    <div><label>Make / model</label><input name="make_model" value="${esc(m.make_model)}"></div>
+    <div><label>Notes</label><textarea name="notes" placeholder="Where it lives, serial number, manual location…">${esc(m.notes)}</textarea></div>
+    <div class="row wrap"><button class="btn primary">Save</button><button type="button" class="btn" data-close>Cancel</button>${m.id ? '<button type="button" class="btn danger" id="del">Delete</button>' : ""}</div></form>`,
+  (root, close) => {
+    root.querySelector("#f").onsubmit = async (e) => {
+      e.preventDefault();
+      const f = formData(e.target); Object.keys(f).forEach((k) => f[k] === "" && (f[k] = null));
+      const r = m.id ? await sb.from("machines").update(f).eq("id", m.id) : await sb.from("machines").insert(f);
+      if (r.error) return toast(r.error.message);
+      close(); refresh?.();
+    };
+    root.querySelector("#del")?.addEventListener("click", async () => {
+      if (!confirm(`Delete ${m.name} and all its tasks and log? This can't be undone.`)) return;
+      const { error } = await sb.from("machines").delete().eq("id", m.id);
+      if (error) return toast(error.message);
+      close(); refresh?.();
+    });
+  });
+}
+
+function editMaintTask(t, refresh) {
+  const n = t.interval_days ?? 30;
+  const [qty, unit] = n % 365 === 0 ? [n / 365, 365] : n % 30 === 0 ? [n / 30, 30] : n % 7 === 0 ? [n / 7, 7] : [n, 1];
+  sheet(`<form class="stack" id="f"><h2>${t.id ? "Edit task" : "New maintenance task"}</h2>
+    <div><label>Task</label><input name="title" value="${esc(t.title)}" placeholder="e.g. Clean and wax table" required></div>
+    <div><label>How often</label><div class="row" style="gap:8px"><input name="qty" type="number" min="1" value="${qty}" style="max-width:90px" required>
+      <select name="unit">${[[1, "days"], [7, "weeks"], [30, "months"], [365, "years"]].map(([v, l]) => `<option value="${v}" ${v === unit ? "selected" : ""}>${l}</option>`).join("")}</select></div></div>
+    <div><label>How to do it</label><textarea name="instructions" style="min-height:220px" placeholder="1. Unplug the machine&#10;2. …&#10;- Use **bold** for warnings">${esc(t.instructions)}</textarea></div>
+    <div class="row wrap"><button class="btn primary">Save</button><button type="button" class="btn" data-close>Cancel</button>${t.id ? '<button type="button" class="btn danger" id="del">Delete</button>' : ""}</div></form>`,
+  (root, close) => {
+    root.querySelector("#f").onsubmit = async (e) => {
+      e.preventDefault();
+      const f = formData(e.target);
+      const row = { title: f.title, instructions: f.instructions ?? "", interval_days: Math.max(1, Math.round(Number(f.qty) * Number(f.unit))) };
+      const r = t.id ? await sb.from("maintenance_tasks").update(row).eq("id", t.id) : await sb.from("maintenance_tasks").insert({ ...row, machine_id: t.machine_id });
+      if (r.error) return toast(r.error.message);
+      close(); refresh?.();
+    };
+    root.querySelector("#del")?.addEventListener("click", async () => {
+      if (!confirm("Delete this task? Past log entries stay.")) return;
+      const { error } = await sb.from("maintenance_tasks").delete().eq("id", t.id);
+      if (error) return toast(error.message);
+      close(); refresh?.();
+    });
+  });
 }
 
 // SOP photos live in a private bucket; turn stored paths into links that expire after an hour.
