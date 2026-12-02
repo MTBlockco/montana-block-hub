@@ -1,5 +1,6 @@
 // Clock in / clock out. Every punch is saved in the hub and written to Square Team as a timecard,
 // so Square stays the payroll record. Pay rates are read from Square at punch time and never stored in the hub.
+// Auth is checked in here (signed-in user via getCaller, or the DB cron token for the 5:10 PM auto clock-out).
 import { cors, json, getCaller } from "./common.ts";
 
 const LOCATION = "6F0DGS0PWKQ1Q";
@@ -36,9 +37,80 @@ async function breakType(kind: Kind) {
   return list.find((b: { break_name: string }) => b.break_name.toLowerCase() === BREAKS[kind].name.toLowerCase()) ?? null;
 }
 
+// Close an open shift at `when`: hub row, any open break, and the Square timecard. Returns a Square note ("" if fine).
+// deno-lint-ignore no-explicit-any
+async function closeEntry(service: any, open: any, when: Date) {
+  await service.from("time_entries").update({ clock_out: when.toISOString() }).eq("id", open.id);
+  await service.from("time_breaks").update({ end_at: when.toISOString() }).eq("user_id", open.user_id).is("end_at", null);
+  try {
+    if (!open.square_timecard_id) throw new Error(Deno.env.get("SQUARE_ACCESS_TOKEN") ? "No Square timecard for this shift." : "NO_TOKEN");
+    const cur = (await square(`/labor/timecards/${open.square_timecard_id}`)).timecard;
+    if (cur.status === "CLOSED") {
+      await service.from("time_entries").update({ clock_out: cur.end_at, square_status: "synced" }).eq("id", open.id);
+    } else {
+      const breaks = (cur.breaks ?? []).map((b: Record<string, unknown>) => (b.end_at ? b : { ...b, end_at: denver(when) }));
+      const upd = (await square(`/labor/timecards/${cur.id}`, "PUT", {
+        timecard: { ...cur, breaks, end_at: denver(when), status: "CLOSED" },
+      })).timecard;
+      await service.from("time_entries").update({ square_version: upd.version, square_status: "synced", square_error: null }).eq("id", open.id);
+    }
+    return "";
+  } catch (e) {
+    const msg = (e as Error).message;
+    await service.from("time_entries").update({ square_status: msg === "NO_TOKEN" ? "pending" : "error", square_error: msg === "NO_TOKEN" ? null : msg }).eq("id", open.id);
+    return msg === "NO_TOKEN" ? "" : "Saved in the hub, but Square didn't take it. Mitchell has been flagged.";
+  }
+}
+
+const denverClock = (d: Date) => {
+  const p = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Denver", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).formatToParts(d);
+  const g = (t: string) => p.find((x) => x.type === t)!.value;
+  return { date: `${g("year")}-${g("month")}-${g("day")}`, minutes: (Number(g("hour")) % 24) * 60 + Number(g("minute")) };
+};
+const CUTOFF = 17 * 60 + 10; // 5:10 PM
+
+// 5:10 PM: clock out everyone still on (regular + Extra hours) who isn't approved to stay late today, then tell Mitchell.
+// deno-lint-ignore no-explicit-any
+async function autoClockout(service: any) {
+  const now = new Date(), { date, minutes } = denverClock(now);
+  if (minutes < CUTOFF || minutes > CUTOFF + 15) return { skipped: "not 5:10 PM in Denver" };
+  const { data: owner } = await service.from("profiles").select("id").eq("role", "owner").eq("active", true).limit(1).single();
+  const { data: ok } = await service.from("late_approvals").select("user_id").eq("work_date", date);
+  const approved = new Set((ok ?? []).map((a: { user_id: string }) => a.user_id));
+  const names = new Map(((await service.from("profiles").select("id, full_name")).data ?? []).map((p: { id: string; full_name: string }) => [p.id, p.full_name]));
+  const out: string[] = [], problems: string[] = [];
+  for (const e of (await service.from("time_entries").select("*").is("clock_out", null)).data ?? []) {
+    if (approved.has(e.user_id)) continue;
+    const note = await closeEntry(service, e, now);
+    out.push(names.get(e.user_id) ?? "Someone");
+    if (note) problems.push(`${names.get(e.user_id)}: Square didn't take the clock-out (${note})`);
+    await service.from("time_entries").update({ edit_note: "Auto clocked out at 5:10 PM" }).eq("id", e.id);
+    await service.from("activity_log").insert({ user_id: e.user_id, action: "clock_out", detail: { auto: "5:10 PM" } });
+  }
+  for (const e of (await service.from("extra_time_entries").select("*").is("clock_out", null)).data ?? []) {
+    if (approved.has(e.user_id)) continue;
+    await service.from("extra_time_entries").update({ clock_out: now.toISOString(), note: `${e.note ? e.note + " " : ""}Auto clocked out at 5:10 PM.` }).eq("id", e.id);
+    out.push(`${names.get(e.user_id) ?? "Someone"} (Extra hours)`);
+  }
+  if (out.length && owner) {
+    await service.from("todos").insert({ title: `Auto clocked out at 5:10 PM – ${out.join(", ")}`,
+      note: `These people were still on the clock at 5:10 PM and weren't approved to stay late, so the hub clocked them out.${problems.length ? "\n\n" + problems.join("\n") : ""}`,
+      assigned_to: owner.id, created_by: owner.id, for_everyone: false, due_date: date });
+  }
+  return { ok: true, clocked_out: out };
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json({ error: "POST only" }, 405);
+  // Scheduled 5:10 PM auto clock-out (pg_cron with the DB cron token).
+  if (req.headers.get("x-cron-token")) {
+    const { createClient } = await import("npm:@supabase/supabase-js@2");
+    const service = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
+    const { data: tok } = await service.from("app_settings").select("value").eq("key", "cron_token").single();
+    if (!tok || tok.value !== req.headers.get("x-cron-token")) return json({ error: "Not allowed" }, 403);
+    try { return json(await autoClockout(service)); } catch (e) { console.error(e); return json({ error: (e as Error).message }, 500); }
+  }
   const caller = await getCaller(req);
   if (caller instanceof Response) return caller;
   const { service, user } = caller;
@@ -137,6 +209,20 @@ Deno.serve(async (req) => {
     } catch (e) { return json({ ok: false, shape, error: (e as Error).message === "NO_TOKEN" ? "No Square token saved" : (e as Error).message }); }
   }
 
+  // Mitchell/admins: clock someone else out now (from a late clock-in to-do). Closes regular and Extra hours clocks.
+  if (body.action === "admin_clock_out") {
+    if (!["admin", "owner"].includes(caller.profile.role)) return json({ error: "Admins only" }, 403);
+    const uid = String(body.user_id ?? "");
+    const now = new Date();
+    const { data: theirs } = await service.from("time_entries").select("*").eq("user_id", uid).is("clock_out", null).maybeSingle();
+    const note = theirs ? await closeEntry(service, theirs, now) : "";
+    if (theirs) await service.from("time_entries").update({ edit_note: `Clocked out by ${caller.profile.full_name} (late clock-in)` }).eq("id", theirs.id);
+    const { data: xs } = await service.from("extra_time_entries").select("id, note").eq("user_id", uid).is("clock_out", null);
+    for (const x of xs ?? []) await service.from("extra_time_entries").update({ clock_out: now.toISOString(), note: `${x.note ? x.note + " " : ""}Clocked out by ${caller.profile.full_name} (late).` }).eq("id", x.id);
+    await service.from("activity_log").insert({ user_id: user.id, action: "admin_clock_out", detail: { user_id: uid } });
+    return json({ ok: true, closed: (theirs ? 1 : 0) + (xs ?? []).length, note });
+  }
+
   if (body.action === "clock_in") {
     if (open) return json({ error: "You're already clocked in.", open }, 409);
     const now = new Date();
@@ -178,27 +264,7 @@ Deno.serve(async (req) => {
 
   if (body.action === "clock_out") {
     if (!open) return json({ error: "You're not clocked in." }, 409);
-    const now = new Date();
-    await service.from("time_entries").update({ clock_out: now.toISOString() }).eq("id", open.id);
-    await service.from("time_breaks").update({ end_at: now.toISOString() }).eq("user_id", user.id).is("end_at", null);
-    let squareNote = "";
-    try {
-      if (!open.square_timecard_id) throw new Error(Deno.env.get("SQUARE_ACCESS_TOKEN") ? "No Square timecard for this shift." : "NO_TOKEN");
-      const cur = (await square(`/labor/timecards/${open.square_timecard_id}`)).timecard;
-      if (cur.status === "CLOSED") {
-        await service.from("time_entries").update({ clock_out: cur.end_at, square_status: "synced" }).eq("id", open.id);
-      } else {
-        const breaks = (cur.breaks ?? []).map((b: Record<string, unknown>) => (b.end_at ? b : { ...b, end_at: denver(now) }));
-        const upd = (await square(`/labor/timecards/${cur.id}`, "PUT", {
-          timecard: { ...cur, breaks, end_at: denver(now), status: "CLOSED" },
-        })).timecard;
-        await service.from("time_entries").update({ square_version: upd.version, square_status: "synced", square_error: null }).eq("id", open.id);
-      }
-    } catch (e) {
-      const msg = (e as Error).message;
-      await service.from("time_entries").update({ square_status: msg === "NO_TOKEN" ? "pending" : "error", square_error: msg === "NO_TOKEN" ? null : msg }).eq("id", open.id);
-      squareNote = msg === "NO_TOKEN" ? "" : "Saved in the hub, but Square didn't take it. Mitchell has been flagged.";
-    }
+    const squareNote = await closeEntry(service, open, new Date());
     await service.from("activity_log").insert({ user_id: user.id, action: "clock_out" });
     return json({ ok: true, open: null, note: squareNote });
   }

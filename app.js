@@ -458,6 +458,9 @@ async function renderTodos(el) {
       ${/^Review Engraving/i.test(t.title) && !t.done_at && !RO() ? `<div class="row wrap" style="gap:8px;margin-top:8px">
         <button class="btn sm primary" data-approve="${t.id}">✓ Approve</button>
         <button class="btn sm" data-changes="${t.id}">Request changes</button></div>` : ""}
+      ${t.late_user && !t.done_at && !RO() && ["admin", "owner"].includes(state.profile.role) ? `<div class="row wrap" style="gap:8px;margin-top:8px">
+        <button class="btn sm primary" data-late-ok="${t.id}">✓ Approve staying late</button>
+        <button class="btn sm" data-late-out="${t.id}">Clock them out now</button></div>` : ""}
       <div class="small muted">${t.done_at ? `Done by ${esc(who(t.done_by))} ${new Date(t.done_at).toLocaleDateString("en-US", { month: "short", day: "numeric" })}`
         : mine ? `For ${t.for_everyone ? "everyone" : esc(who(t.assigned_to))}` : t.created_by === me ? (t.for_everyone ? "For everyone · from you" : "Note to self") : `From ${esc(who(t.created_by))}${t.for_everyone ? " · for everyone" : ""}`}</div>
       ${RO() ? "" : `<div class="row" style="margin-top:6px"><button class="btn sm" data-edit-todo="${t.id}">Edit</button></div>`}</div></div></div>`;
@@ -503,6 +506,24 @@ async function renderTodos(el) {
     const { error } = await sb.from("todos").update({ note }).eq("id", t.id);
     if (error) return toast(error.message);
     toast("Changes sent to Claude"); renderTodos(el);
+  }));
+  // Late clock-in (after 5:10 PM): approve for that day, or clock them out (closes Square too).
+  el.querySelectorAll("[data-late-ok]").forEach((b) => (b.onclick = async (e) => {
+    e.stopPropagation();
+    const t = all.find((x) => x.id === b.dataset.lateOk);
+    const { error } = await sb.from("late_approvals").upsert({ user_id: t.late_user, work_date: t.late_date, approved_by: me });
+    if (error) return toast(error.message);
+    await sb.from("todos").update({ done_at: new Date().toISOString(), done_by: me, note: (t.note ? t.note + "\n" : "") + "Approved to stay late." }).eq("id", t.id);
+    log("late_approved", "todo", t.id, { user_id: t.late_user, date: t.late_date }); toast(`${nameOf(t.late_user).split(" ")[0]} is OK to stay late`); renderTodos(el);
+  }));
+  el.querySelectorAll("[data-late-out]").forEach((b) => (b.onclick = async (e) => {
+    e.stopPropagation();
+    const t = all.find((x) => x.id === b.dataset.lateOut);
+    if (!confirm(`Clock ${nameOf(t.late_user)} out now?`)) return;
+    const r = await fnCall("timeclock", { action: "admin_clock_out", user_id: t.late_user });
+    if (!r?.ok) return toast(r?.error || "Couldn't clock them out");
+    await sb.from("todos").update({ done_at: new Date().toISOString(), done_by: me, note: (t.note ? t.note + "\n" : "") + "Clocked out by " + state.profile.full_name.split(" ")[0] + "." }).eq("id", t.id);
+    toast(r.closed ? `Clocked ${nameOf(t.late_user).split(" ")[0]} out` + (r.note ? `. ${r.note}` : "") : "They were already clocked out"); renderTodos(el);
   }));
   el.querySelectorAll("[data-todo-img]").forEach((im) => (im.onclick = (e) => {
     e.stopPropagation();
@@ -3957,14 +3978,23 @@ async function renderTimeclockAdmin(root) {
   const open = sq?.ok ? sq.on.map((o) => ({ user_id: o.user_id, clock_in: o.clock_in, name: o.user_id ? nameOf(o.user_id) : "Someone without a hub login" }))
                       : ((await sb.from("time_entries").select("*").is("clock_out", null)).data ?? []);
   const issues = (week ?? []).filter((e) => e.square_status === "error");
+  const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/Denver" });
+  const lateOk = new Set(((await sb.from("late_approvals").select("user_id").eq("work_date", today)).data ?? []).map((a) => a.user_id));
   root.innerHTML = `<div id="wcalwrap" style="margin-bottom:12px"></div>
     <div class="card stack"><div class="row between"><h2 style="margin:0">On the clock now</h2><span class="badge ${open?.length ? "ok" : ""}">${open?.length ?? 0}</span></div>
-      ${(open ?? []).map((e) => `<div class="row between"><span>${esc(e.name ?? nameOf(e.user_id))}</span><span class="small muted">since ${timeOf(e.clock_in)} · ${hm(entryMs(e))}</span></div>`).join("") || '<p class="small muted" style="margin:0">Nobody is clocked in.</p>'}
+      ${(open ?? []).map((e) => `<div class="row between wrap" style="gap:6px"><span>${esc(e.name ?? nameOf(e.user_id))}</span><span class="row" style="gap:6px"><span class="small muted">since ${timeOf(e.clock_in)} · ${hm(entryMs(e))}</span>${e.user_id ? (lateOk.has(e.user_id) ? '<span class="badge ok">OK late today</span>' : `<button class="btn sm" data-lateok="${e.user_id}">OK to stay late today</button>`) : ""}</span></div>`).join("") || '<p class="small muted" style="margin:0">Nobody is clocked in.</p>'}
+      <p class="small muted" style="margin:0">Everyone is clocked out automatically at 5:10 PM unless marked OK to stay late.</p>
     </div>
     <div class="card section"><h2>This week</h2>
       <table><tr><th>Person</th><th>Hours</th></tr>${Object.entries(byUser).sort((a, b) => b[1] - a[1]).map(([id, ms]) => `<tr><td>${esc(nameOf(id))}</td><td>${hm(ms)}</td></tr>`).join("") || '<tr><td colspan="2" class="muted">No punches yet this week.</td></tr>'}</table>
       ${issues.length ? `<p class="small error">${issues.length} punch${issues.length > 1 ? "es" : ""} didn't reach Square: ${issues.map((e) => esc(nameOf(e.user_id)) + " " + new Date(e.clock_in).toLocaleDateString([], { month: "short", day: "numeric" })).join(", ")}. Fix those in Square Team.</p>` : ""}
     </div>`;
+  root.querySelectorAll("[data-lateok]").forEach((b) => (b.onclick = async () => {
+    const { error } = await sb.from("late_approvals").upsert({ user_id: b.dataset.lateok, work_date: today, approved_by: state.profile.id });
+    if (error) return toast(error.message);
+    log("late_approved", "profile", b.dataset.lateok, { date: today });
+    b.outerHTML = '<span class="badge ok">OK late today</span>'; toast("Won't be clocked out at 5:10 today");
+  }));
   await renderWorkCalendar(root.querySelector("#wcalwrap"));
   await renderExtraPay(root);
   const { data: x } = await sb.from("extra_time_entries").select("*").gte("clock_in", weekStart(-1).toISOString()).order("clock_in", { ascending: false });
