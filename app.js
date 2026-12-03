@@ -1369,6 +1369,8 @@ function viewOrder(o, a, wholesale, done) {
     <div class="row between section" style="margin-bottom:4px"><h3 style="margin:0">📷 Photos</h3>
       <label class="btn sm" style="cursor:pointer">+ Add photo<input type="file" accept="image/*" multiple id="ophoto" hidden></label></div>
     <div id="ophotos"><p class="small muted" style="margin:0">Loading photos…</p></div>
+    <div class="row between section" style="margin-bottom:4px"><h3 style="margin:0">📐 Build sheets</h3>${RO() ? "" : '<button class="btn sm" id="obb">+ New</button>'}</div>
+    <div id="obbs"><p class="small muted" style="margin:0">Loading…</p></div>
     <div class="row wrap section">
       ${can("lead") || OFFICE ? '<button class="btn primary" id="ofulfill">✅ Mark complete (fulfill in Shopify)</button>' : ""}
       ${can("lead") && !OFFICE ? '<button class="btn" id="ojob">+ Job from this order</button>' : ""}
@@ -1376,6 +1378,8 @@ function viewOrder(o, a, wholesale, done) {
     </div>
     ${a?.updated_by ? `<p class="small muted">Last updated by ${esc(nameOf(a.updated_by))} · ${new Date(a.updated_at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</p>` : ""}`,
   (root, close) => {
+    fillBuildSheets(root.querySelector("#obbs"), { orderRef: o.name });
+    root.querySelector("#obb")?.addEventListener("click", () => bbOpen(null, { ref: [o.name, o.customer].filter(Boolean).join(" – ") }));
     const showPhotos = async () => {
       const list = await orderPhotoList(o);
       const el = root.querySelector("#ophotos"); if (!el) return;
@@ -2029,6 +2033,8 @@ async function viewJob(j, done) {
     })()}
     ${isBoxJob(j) ? '<div id="jobboxes"></div>' : ""}
     ${j.shopify_order_id ? '<div id="jobphotos"></div>' : ""}
+    <div class="row between section" style="margin-bottom:4px"><h3 style="margin:0">📐 Build sheets</h3>${RO() ? "" : '<button class="btn sm" id="jobbb">+ New</button>'}</div>
+    <div id="jobbbs"><p class="small muted" style="margin:0">Loading…</p></div>
     <h3 class="section" style="margin-bottom:4px">Job notes</h3>
     <div class="notes">${noteList(notesFor(null)) || '<p class="small muted" style="margin:0">No notes yet. Anything the next guy should know goes here.</p>'}${noteForm(null)}</div>
     ${(timers ?? []).length ? `<details class="section"><summary class="small">Time log (${timers.length})</summary>
@@ -2044,6 +2050,8 @@ async function viewJob(j, done) {
     </div>`, (root, close) => {
     if (canMaterials()) fillJobMaterials(root.querySelector("#jobmat"), j);
     if (j.shopify_order_id) fillJobPhotos(root.querySelector("#jobphotos"), j);
+    fillBuildSheets(root.querySelector("#jobbbs"), { jobId: j.id });
+    root.querySelector("#jobbb")?.addEventListener("click", () => bbOpen(null, { ref: [j.title, j.customer].filter(Boolean).join(" – ") }));
     if (isBoxJob(j)) fillJobBoxes(root.querySelector("#jobboxes"), j, () => { close(); reopenJob(j.id, done); });
     root.querySelectorAll("[data-start]").forEach((b) => (b.onclick = async () => {
       const { error } = await sb.rpc("job_timer_start", { p_step: b.dataset.start });
@@ -3401,8 +3409,217 @@ const EPOXY_RATES = [
   { label: "Knife blocks (tables)", short: "knife block tables", oz: 25, per: "per table" },
 ];
 
+// ---------------------------------------------------------------- End grain butcher block calculator
+// Finished size -> build sheet: layers, glue-up #1, crosscut, glue-up #2, finish, plus three to-scale drawings.
+// Shop settings live in calc_settings (admins edit); saved sheets live in build_sheets (attached to a job or an order #).
+const BB_DEFAULTS = { layer: 1.6875, std_thickness: 2, std_slice: 2.3125, flatten: 0.25, kerf: 0.125, min_over: 0.25, trim: 0.5, waste_pct: 20 };
+let bbSettingsCache = null;
+async function bbSettings(force) {
+  if (bbSettingsCache && !force) return bbSettingsCache;
+  const { data } = await sb.from("calc_settings").select("value").eq("key", "butcher_block").maybeSingle();
+  return (bbSettingsCache = { ...BB_DEFAULTS, ...(data?.value ?? {}) });
+}
+// Shop fraction to the nearest 1/16": 37-1/8"
+function f16(x, unit = '"') {
+  const n = Math.round(x * 16), w = Math.floor(n / 16); let r = n % 16, d = 16;
+  while (r && r % 2 === 0) { r /= 2; d /= 2; }
+  return (r ? (w ? `${w}-${r}/${d}` : `${r}/${d}`) : `${w}`) + unit;
+}
+function bbCalc(inp, s) {
+  const E = 1e-9, L = inp.length, W = inp.width, T = inp.thickness || s.std_thickness;
+  const long = Math.max(L, W), short = Math.min(L, W);
+  // Layers stack along the LONGEST side. Round up, then make sure there's at least the minimum overage.
+  let n = Math.ceil(long / s.layer - E);
+  if (n * s.layer < long + s.min_over - E) n += 1;
+  const std = Math.abs(T - s.std_thickness) < 1e-6;
+  const slice = std ? s.std_slice : T + s.flatten + s.kerf;
+  const sliceH = std ? s.std_slice : slice - s.kerf;
+  const g1L = Math.ceil(n * slice - E), g1W = Math.ceil(short + s.trim - E);
+  const q = Math.max(1, Math.round(inp.qty || 1));
+  const bf = (g1L * g1W * s.layer) / 144;
+  return { L, W, T, long, short, n, std, slice, sliceH, g1L, g1W, g1T: s.layer, g2L: n * s.layer, g2W: g1W, g2H: sliceH, q, bf, bfWaste: bf * (1 + s.waste_pct / 100), layer: s.layer, waste: s.waste_pct };
+}
+// Three to-scale drawings (SVG). Colors are fixed so they print the same on paper.
+function bbDrawings(r) {
+  const dim = (x1, y1, x2, y2, label, vertical) => {
+    const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+    return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#222" stroke-width="1.2" marker-start="url(#bba)" marker-end="url(#bba)"/>
+      <text x="${vertical ? mx - 8 : mx}" y="${vertical ? my : my + 18}" font-size="15" font-weight="700" text-anchor="${vertical ? "end" : "middle"}" dominant-baseline="${vertical ? "middle" : "auto"}">${label}</text>`;
+  };
+  const defs = `<defs><marker id="bba" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#222"/></marker></defs>`;
+  const svg = (w, h, body) => `<svg viewBox="0 0 ${w} ${h}" width="100%" style="max-width:${w}px;display:block;margin:0 auto;background:#fff;border:1px solid #ccc;border-radius:8px" font-family="Arial,Helvetica,sans-serif" xmlns="http://www.w3.org/2000/svg">${defs}<rect width="${w}" height="${h}" fill="#fff"/>${body}</svg>`;
+  // 1. Glue-up #1 top view
+  const W1 = 720, sc1 = Math.min(560 / r.g1L, 230 / r.g1W), x0 = 110, y0 = 40, gw = r.g1L * sc1, gh = r.g1W * sc1;
+  let d1 = `<text x="${W1 / 2}" y="24" font-size="16" font-weight="700" text-anchor="middle">1 · Glue-up #1 (top view) – crosscut into ${r.n} slices @ ${f16(r.slice)}</text>
+    <rect x="${x0}" y="${y0}" width="${gw}" height="${gh}" fill="#e9d6b4" stroke="#222" stroke-width="2"/>`;
+  const strips = Math.max(3, Math.round(r.g1W / 3));
+  for (let i = 1; i < strips; i++) d1 += `<line x1="${x0}" y1="${y0 + (gh * i) / strips}" x2="${x0 + gw}" y2="${y0 + (gh * i) / strips}" stroke="#b89a6a" stroke-width="1"/>`;
+  const segW = r.slice * sc1, every = segW >= (r.n > 9 ? 22 : 14) ? 1 : segW >= 11 ? 2 : 5;
+  for (let i = 1; i <= r.n; i++) {
+    const x = x0 + i * segW;
+    if (x < x0 + gw - 0.5) d1 += `<line x1="${x}" y1="${y0 - 4}" x2="${x}" y2="${y0 + gh + 4}" stroke="#c00" stroke-width="1.4" stroke-dasharray="5 4"/>`;
+    if (i === 1 || i === r.n || (i % every === 0 && (every === 1 || (i !== 2 && i !== r.n - 1)))) d1 += `<text x="${x - segW / 2}" y="${y0 + gh / 2 + 5}" font-size="${Math.min(14, Math.max(9, segW * 0.8))}" font-weight="700" fill="#7a1010" text-anchor="middle">${i}</text>`;
+  }
+  if (r.g1L - r.n * r.slice > 0.05) d1 += `<text x="${x0 + (r.n * r.slice + (r.g1L - r.n * r.slice) / 2) * sc1}" y="${y0 + gh + 16}" font-size="10" fill="#555" text-anchor="middle">offcut</text>`;
+  d1 += `<text x="${x0 + gw / 2}" y="${y0 + 16}" font-size="11" fill="#5a4320" text-anchor="middle">strips run lengthwise →</text>`;
+  d1 += dim(x0, y0 + gh + 26, x0 + gw, y0 + gh + 26, `${r.g1L}" long`) + dim(x0 - 16, y0, x0 - 16, y0 + gh, `${r.g1W}" wide`, true);
+  const H1 = y0 + gh + 56;
+  // 2. One slice, before and after rolling 90°
+  const sc2 = 46, a = r.slice * sc2, b = r.layer * sc2, H2 = 40 + Math.max(a, b) + 70;
+  const bx = 120, by = 50 + (Math.max(a, b) - b), ax = 450, ay = 50 + (Math.max(a, b) - a);
+  const d2 = `<text x="360" y="24" font-size="16" font-weight="700" text-anchor="middle">2 · One slice: roll it 90° onto its edge, end grain up</text>
+    <rect x="${bx}" y="${by}" width="${a}" height="${b}" fill="#e9d6b4" stroke="#222" stroke-width="2"/>
+    ${Array.from({ length: 5 }, (_, i) => `<line x1="${bx}" y1="${by + (b * (i + 1)) / 6}" x2="${bx + a}" y2="${by + (b * (i + 1)) / 6}" stroke="#b89a6a"/>`).join("")}
+    <text x="${bx + a / 2}" y="${by - 8}" font-size="12" text-anchor="middle">as cut (side grain up)</text>
+    ${dim(bx, by + b + 18, bx + a, by + b + 18, f16(r.slice))}${dim(bx - 12, by, bx - 12, by + b, f16(r.layer), true)}
+    <path d="M${bx + a + 40},${50 + Math.max(a, b) / 2} q60,-60 120,0" fill="none" stroke="#c00" stroke-width="2.5" marker-end="url(#bba)"/>
+    <text x="${bx + a + 100}" y="${50 + Math.max(a, b) / 2 - 36}" font-size="14" font-weight="700" fill="#c00" text-anchor="middle">roll 90°</text>
+    <rect x="${ax}" y="${ay}" width="${b}" height="${a}" fill="#d9bf8f" stroke="#222" stroke-width="2"/>
+    ${Array.from({ length: 5 }, (_, i) => `<line x1="${ax + (b * (i + 1)) / 6}" y1="${ay}" x2="${ax + (b * (i + 1)) / 6}" y2="${ay + a}" stroke="#a7834f"/>`).join("")}
+    <text x="${ax + b / 2}" y="${ay - 8}" font-size="12" font-weight="700" text-anchor="middle">END GRAIN UP</text>
+    ${dim(ax, ay + a + 18, ax + b, ay + a + 18, f16(r.layer) + " layer")}${dim(ax + b + 14, ay, ax + b + 14, ay + a, "", true)}
+    <text x="${ax + b + 22}" y="${ay + a / 2 + 5}" font-size="15" font-weight="700">${f16(r.sliceH)} tall</text>`;
+  // 3. Glue-up #2 top view with the final trim box
+  const sc3 = Math.min(560 / r.g2L, 260 / r.g2W), x3 = 110, y3 = 40, w3 = r.g2L * sc3, h3 = r.g2W * sc3;
+  let d3 = `<text x="360" y="24" font-size="16" font-weight="700" text-anchor="middle">3 · Glue-up #2 (top view) – ${r.n} layers along the long side</text>
+    <rect x="${x3}" y="${y3}" width="${w3}" height="${h3}" fill="#d9bf8f" stroke="#222" stroke-width="2"/>`;
+  for (let i = 1; i < r.n; i++) d3 += `<line x1="${x3 + i * r.layer * sc3}" y1="${y3}" x2="${x3 + i * r.layer * sc3}" y2="${y3 + h3}" stroke="#8a6a3a" stroke-width="1"/>`;
+  const tw = r.long * sc3, th = r.short * sc3, tx = x3 + (w3 - tw) / 2, ty = y3 + (h3 - th) / 2;
+  d3 += `<rect x="${tx}" y="${ty}" width="${tw}" height="${th}" fill="none" stroke="#d00" stroke-width="3"/>
+    <rect x="${tx + tw / 2 - 95}" y="${ty + th / 2 - 14}" width="190" height="26" rx="4" fill="#fff" stroke="#d00"/>
+    <text x="${tx + tw / 2}" y="${ty + th / 2 + 5}" font-size="16" font-weight="700" fill="#d00" text-anchor="middle">trim ${f16(r.long)} × ${f16(r.short)}</text>`;
+  d3 += dim(x3, y3 + h3 + 26, x3 + w3, y3 + h3 + 26, `${f16(r.g2L)} (${r.n} × ${f16(r.layer)})`) + dim(x3 - 16, y3, x3 - 16, y3 + h3, f16(r.g2W), true);
+  const H3 = y3 + h3 + 56;
+  return [svg(W1, H1, d1), svg(720, H2, d2), svg(720, H3, d3)];
+}
+function bbSheetBody(r, inp) {
+  const rows = [
+    ["Final size", `${f16(r.L)} × ${f16(r.W)} × ${f16(r.T)} ${r.std ? "(standard)" : "<b>(custom thickness)</b>"}`],
+    ["Layers", `<b>${r.n}</b> × ${f16(r.layer)} = <b>${f16(r.g2L)}</b> along the ${f16(r.long)} side`],
+    ["Glue-up #1", `<b>${r.g1L}" L × ${r.g1W}" W × ${f16(r.g1T)}</b> (strips planed to ${f16(r.layer)})`],
+    ["Crosscut", `<b>${r.n} slices @ ${f16(r.slice)}</b>${r.std ? "" : ` (${f16(r.T)} + ${f16(0.25).replace('"', "")} flatten + ${f16(0.125).replace('"', "")} kerf)`}`],
+    ["Glue-up #2", `<b>${f16(r.g2L)} × ${f16(r.g2W)} × ${f16(r.g2H)}</b> (slices rolled 90°, end grain up)`],
+    ["Finish", `Flatten to <b>${f16(r.T)}</b>, square, trim to <b>${f16(r.long)} × ${f16(r.short)}</b>`],
+    ["Lumber", `${fmtN(r.bf, 1)} BF of ${f16(r.layer)} stock · <b>${fmtN(r.bfWaste, 1)} BF</b> with ${r.waste}% waste`],
+  ];
+  const totals = r.q > 1 ? `<div class="bb-tot"><b>×${r.q} boards:</b> ${r.n * r.q} slices total · ${r.g1L * r.q}" of glue-up #1 (${r.q} × ${r.g1L}") · ${fmtN(r.bfWaste * r.q, 1)} BF with waste</div>` : "";
+  const [d1, d2, d3] = bbDrawings(r);
+  return `<div class="bb-head"><b>${esc(inp.ref || "End grain butcher block")}</b>${inp.wood ? ` · ${esc(inp.wood)}` : ""}${r.q > 1 ? ` · Qty ${r.q}` : ""}</div>
+    ${totals}<table class="bb-table">${rows.map(([k, v]) => `<tr><th>${k}</th><td>${v}</td></tr>`).join("")}</table>${r.q > 1 ? '<p class="bb-note">Numbers above are per board.</p>' : ""}
+    <ol class="bb-steps"><li>Plane strips to ${f16(r.layer)} thick. Glue up <b>glue-up #1: ${r.g1L}" × ${r.g1W}"</b>, strips running the long way.</li>
+      <li>Crosscut into <b>${r.n} slices at ${f16(r.slice)}</b> (drawing 1).</li>
+      <li>Roll every slice 90° onto its edge, end grain up (drawing 2).</li>
+      <li>Glue the ${r.n} slices side by side: <b>glue-up #2 ${f16(r.g2L)} × ${f16(r.g2W)} × ${f16(r.g2H)}</b>.</li>
+      <li>Flatten to ${f16(r.T)}, square it, trim to <b>${f16(r.long)} × ${f16(r.short)}</b> (red box, drawing 3).</li></ol>
+    <div class="bb-draw">${d1}</div><div class="bb-draw">${d2}</div><div class="bb-draw">${d3}</div>`;
+}
+const BB_CSS = `.bb-head{font-size:1.15em;margin:0 0 8px}.bb-tot{border:2px solid #000;padding:6px 10px;margin:0 0 10px;display:inline-block}
+  .bb-table{width:100%;border-collapse:collapse;margin:0 0 6px}.bb-table th{text-align:left;width:7.5em;vertical-align:top;padding:6px 8px 6px 0;border-bottom:1px solid #bbb;white-space:nowrap}
+  .bb-table td{padding:6px 0;border-bottom:1px solid #bbb}.bb-steps{margin:10px 0 12px 1.2em;padding:0}.bb-steps li{margin:3px 0}.bb-note{font-size:.85em;color:#555;margin:0 0 8px}
+  .bb-draw{margin:0 0 14px;break-inside:avoid}.bb-big{font-size:1.35em}.bb-big .bb-table th,.bb-big .bb-table td{padding:10px 8px 10px 0}`;
+function bbPrint(r, inp, big) {
+  const html = `<!doctype html><html><head><meta charset="utf-8"><title>Build sheet – ${esc(inp.ref || "Butcher block")}</title><style>
+    @page{margin:.45in}body{font:12pt/1.35 -apple-system,"Segoe UI",Arial,sans-serif;color:#000;background:#fff;margin:0}${BB_CSS}
+    h1{font-size:20pt;margin:0 0 2px}.meta{color:#444;margin:0 0 10px}</style></head><body class="${big ? "bb-big" : ""}">
+    <h1>🪵 End Grain Butcher Block – Build Sheet</h1><div class="meta">${new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })} · Montana Block Co.</div>
+    ${bbSheetBody(r, inp)}</body></html>`;
+  const f = document.createElement("iframe");
+  f.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0";
+  document.body.appendChild(f);
+  f.contentDocument.open(); f.contentDocument.write(html); f.contentDocument.close();
+  setTimeout(() => { try { f.contentWindow.focus(); f.contentWindow.print(); } catch { toast("Couldn't open printing on this device."); } setTimeout(() => f.remove(), 60000); }, 300);
+}
+// Open the calculator. `saved` = a build_sheets row to view (uses the settings it was saved with).
+async function bbOpen(saved, preset = {}) {
+  const s = saved ? { ...BB_DEFAULTS, ...saved.settings } : await bbSettings(true);
+  const v = saved?.inputs ?? { ref: preset.ref ?? "", length: "", width: "", thickness: "2", qty: "1", wood: "", ...preset };
+  let big = false, cur = null;
+  sheet(`<div class="row between"><h2 style="margin:0">🪵 End Grain Butcher Block</h2><button class="btn sm" data-close>Close</button></div>
+    <style>${BB_CSS}</style>
+    ${saved ? `<p class="small muted" style="margin:4px 0 8px">Saved ${new Date(saved.created_at).toLocaleDateString()} by ${esc(nameOf(saved.created_by))}. Uses the shop settings from when it was saved.</p>` : ""}
+    <form id="bbf" class="grid2" style="margin-top:8px" onsubmit="return false">
+      <div style="grid-column:1/-1"><label>Order # / customer</label><input name="ref" value="${esc(v.ref ?? "")}" placeholder="e.g. #3812 – Smith (optional)"></div>
+      <div><label>Finished length (in)</label><input name="length" inputmode="decimal" value="${esc(v.length ?? "")}" placeholder="e.g. 37-1/2"></div>
+      <div><label>Finished width (in)</label><input name="width" inputmode="decimal" value="${esc(v.width ?? "")}" placeholder="e.g. 22"></div>
+      <div><label>Finished thickness (in)</label><input name="thickness" inputmode="decimal" value="${esc(v.thickness ?? "2")}"></div>
+      <div><label>Quantity</label><input name="qty" inputmode="numeric" value="${esc(v.qty ?? "1")}"></div>
+      <div style="grid-column:1/-1"><label>Wood / pattern</label><input name="wood" value="${esc(v.wood ?? "")}" placeholder="e.g. Walnut w/ maple border (optional)"></div>
+    </form>
+    <div class="row wrap" style="gap:8px;margin:10px 0">
+      <button class="btn sm" id="bbbig">🔍 Big print</button><button class="btn sm" id="bbprint">🖨 Print</button>
+      ${RO() ? "" : `<button class="btn sm primary" id="bbsave">💾 Save to job / order</button>`}
+      ${can("admin") && !saved ? '<button class="btn sm" id="bbset">⚙ Shop settings</button>' : ""}</div>
+    <div id="bbout" class="calc-out" style="background:#fff;color:#000"></div>`, (el, close) => {
+    const $ = (q) => el.querySelector(q);
+    const run = () => {
+      const f = formData($("#bbf"));
+      const inp = { ...f, length: parseLen(f.length), width: parseLen(f.width), thickness: parseLen(f.thickness) || s.std_thickness, qty: parseInt(f.qty) || 1 };
+      if (!(inp.length > 0 && inp.width > 0 && inp.thickness > 0)) { cur = null; $("#bbout").innerHTML = '<span class="muted">Enter the finished length and width. 37.5 or 37-1/2 both work.</span>'; return; }
+      cur = { r: bbCalc(inp, s), inp, raw: f };
+      $("#bbout").innerHTML = `<div class="${big ? "bb-big" : ""}">${bbSheetBody(cur.r, inp)}</div>`;
+    };
+    $("#bbf").addEventListener("input", run);
+    $("#bbbig").onclick = () => { big = !big; $("#bbbig").classList.toggle("primary", big); run(); };
+    $("#bbprint").onclick = () => cur ? bbPrint(cur.r, cur.inp, big) : toast("Enter a size first");
+    $("#bbsave")?.addEventListener("click", () => cur ? bbSave(cur, s, saved) : toast("Enter a size first"));
+    $("#bbset")?.addEventListener("click", () => bbEditSettings(s, () => { close(); bbOpen(null, formData($("#bbf"))); }));
+    run();
+  });
+}
+async function bbSave(cur, s, saved) {
+  const { data: jobs } = await sb.from("jobs").select("id, title, customer").neq("status", "Complete").is("archived_at", null).order("created_at", { ascending: false }).limit(150);
+  const ref = (cur.raw.ref.match(/#\s?\d{3,6}/)?.[0] ?? "").replace(/\s/g, "");
+  sheet(`<h2 style="margin:0 0 8px">Save build sheet</h2>
+    <form id="bbsf" class="stack">
+      <div><label>Attach to a job</label><select name="job"><option value="">— none —</option>${(jobs ?? []).map((j) => `<option value="${j.id}">${esc(j.title)}${j.customer ? " · " + esc(j.customer) : ""}</option>`).join("")}</select></div>
+      <div><label>…and/or an order #</label><input name="order" value="${esc(ref)}" placeholder="#3812"></div>
+      <p class="small muted" style="margin:0">It shows up on that job and on that Shopify order.</p>
+      <div class="row" style="gap:8px"><button class="btn primary">Save</button><button type="button" class="btn" data-close>Cancel</button></div></form>`, (el, close) => {
+    el.querySelector("#bbsf").onsubmit = async (e) => {
+      e.preventDefault();
+      const f = formData(e.target), order = f.order ? "#" + f.order.replace(/[^\d]/g, "") : null;
+      if (!f.job && !order) return toast("Pick a job or enter an order #");
+      const r = cur.r, title = `${f16(r.L)} × ${f16(r.W)} × ${f16(r.T)}${r.q > 1 ? ` ×${r.q}` : ""}${cur.raw.wood ? " · " + cur.raw.wood : ""}`;
+      const { error } = await sb.from("build_sheets").insert({ job_id: f.job || null, order_ref: order, title, inputs: cur.raw, settings: s, created_by: state.profile.id });
+      if (error) return toast(error.message);
+      log("build_sheet_saved", "job", f.job || null, { order, title }); toast("Build sheet saved"); close();
+    };
+  });
+}
+function bbEditSettings(s, after) {
+  const F = [["layer", "Layer width"], ["std_thickness", "Standard thickness"], ["std_slice", "Standard slice (for standard thickness)"], ["flatten", "Flattening allowance"], ["kerf", "Saw kerf"], ["min_over", "Minimum overage on layers"], ["trim", "Glue-up #1 trim margin (short side)"]];
+  sheet(`<h2 style="margin:0 0 8px">⚙ Butcher block shop settings</h2><form id="bbset" class="stack">
+    ${F.map(([k, l]) => `<div><label>${l} (in)</label><input name="${k}" inputmode="decimal" value="${f16(s[k], "")}"></div>`).join("")}
+    <div><label>Lumber waste %</label><input name="waste_pct" inputmode="numeric" value="${s.waste_pct}"></div>
+    <div class="row" style="gap:8px"><button class="btn primary">Save settings</button><button type="button" class="btn" data-close>Cancel</button></div></form>`, (el, close) => {
+    el.querySelector("#bbset").onsubmit = async (e) => {
+      e.preventDefault();
+      const f = formData(e.target), val = {};
+      for (const [k] of F) { const n = parseLen(f[k]); if (!(n >= 0)) return toast("Check the numbers"); val[k] = n; }
+      val.waste_pct = parseFloat(f.waste_pct) || 0;
+      const { error } = await sb.from("calc_settings").upsert({ key: "butcher_block", value: val, updated_by: state.profile.id, updated_at: new Date().toISOString() });
+      if (error) return toast(error.message);
+      bbSettingsCache = null; log("calc_settings", "settings", null, val); toast("Settings saved"); close(); after?.();
+    };
+  });
+}
+// Build sheets saved to a job (job id) and/or an order (#1234): list them inside the job or order view.
+async function fillBuildSheets(el, { jobId, orderRef }) {
+  if (!el) return;
+  const ors = [jobId ? `job_id.eq.${jobId}` : null, orderRef ? `order_ref.eq."${orderRef}"` : null].filter(Boolean).join(",");
+  const { data } = await sb.from("build_sheets").select("*").or(ors).order("created_at", { ascending: false });
+  if (!(data ?? []).length) { el.innerHTML = '<p class="small muted" style="margin:0">None yet. Make one in Ask → Calculators.</p>'; return; }
+  el.innerHTML = `<div class="list">${data.map((b) => `<div class="item row between" data-bb="${b.id}"><span>📐 ${esc(b.title)}</span><span class="small muted">${fmtDate(b.created_at.slice(0, 10))}</span></div>`).join("")}</div>`;
+  el.querySelectorAll("[data-bb]").forEach((d) => (d.onclick = () => bbOpen(data.find((b) => b.id === d.dataset.bb))));
+}
+
 function renderCalcs(el) {
   el.innerHTML = `
+    <div class="card calc-card">
+      <h3 class="calc-title">🪵 End Grain Butcher Block</h3>
+      <p class="small" style="margin:0 0 10px;text-align:center">Finished size → layers, glue-up #1, crosscut, glue-up #2 and finish, with drawings. Print it or save it to a job or order.</p>
+      <div class="row" style="justify-content:center"><button class="btn primary" id="bbopen">Open build sheet calculator</button></div>
+    </div>
     <div class="card calc-card">
       <h3 class="calc-title">Board Foot Calculator</h3>
       <div class="chips" style="flex-wrap:wrap;margin-bottom:8px">${["4/4", "5/4", "6/4", "8/4"].map((q) => `<button type="button" class="chip" data-q="${q}">${q}</button>`).join("")}</div>
@@ -3466,6 +3683,7 @@ function renderCalcs(el) {
   };
   el.querySelectorAll("[data-ep]").forEach((i) => (i.oninput = ep));
   bf(); ep();
+  $("#bbopen").onclick = () => bbOpen();
 }
 
 async function renderAsk(root) {
