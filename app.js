@@ -3410,9 +3410,11 @@ const EPOXY_RATES = [
 ];
 
 // ---------------------------------------------------------------- End grain butcher block calculator
-// Finished size -> build sheet: layers, glue-up #1, crosscut, glue-up #2, finish, plus three to-scale drawings.
-// Shop settings live in calc_settings (admins edit); saved sheets live in build_sheets (attached to a job or an order #).
-const BB_DEFAULTS = { layer: 1.6875, std_thickness: 2, std_slice: 2.3125, flatten: 0.25, kerf: 0.125, min_over: 0.25, trim: 0.5, waste_pct: 20 };
+// Procedure: project doc claude/butcher-block-job-sheet-procedure.md (Dec 9, 2026).
+// Plain or bordered (border + interior, A/B rows with broken seams). Shop constants in calc_settings (admins edit);
+// saved sheets in build_sheets (attached to a job or an order #).
+const BB_DEFAULTS = { layer: 1.6875, g1_len: 51, oversize: 0.25, flatten: 0.25, kerf: 0.125, std_thickness: 2, std_slice: 2.3125,
+  step: 0.5, min_break: 1.5, min_piece: 1.5, max_piece: 6, solid_max: 3.5, waste_pct: 30 };
 let bbSettingsCache = null;
 async function bbSettings(force) {
   if (bbSettingsCache && !force) return bbSettingsCache;
@@ -3425,103 +3427,259 @@ function f16(x, unit = '"') {
   while (r && r % 2 === 0) { r /= 2; d /= 2; }
   return (r ? (w ? `${w}-${r}/${d}` : `${r}/${d}`) : `${w}`) + unit;
 }
+const BB_COLORS = [[/walnut/i, "#4a2e20", "#fff"], [/cherry/i, "#a8532f", "#fff"], [/maple/i, "#efe0c2", "#222"], [/oak/i, "#c9a26b", "#222"], [/hickory|ash/i, "#d8bf94", "#222"], [/purple/i, "#6b2d4e", "#fff"], [/padauk/i, "#c1442b", "#fff"]];
+const bbColor = (sp) => (BB_COLORS.find(([re]) => re.test(sp || "")) ?? [0, "#c8a878", "#222"]).slice(1);
+// Seams of a strip stack. Row B = row A flipped end for end. Border-to-border seam pairs are the intended "teeth": skipped.
+function bbSeams(widths) {
+  const tot = widths.reduce((a, b) => a + b, 0), a = []; let x = 0;
+  widths.slice(0, -1).forEach((w, i) => { x += w; a.push({ x, border: i === 0 || i === widths.length - 2 }); });
+  const b = a.map((p) => ({ x: tot - p.x, border: p.border }));
+  let min = Infinity;
+  for (const p of a) for (const q of b) if (!(p.border && q.border)) min = Math.min(min, Math.abs(p.x - q.x));
+  return { a: a.map((p) => p.x), b: b.map((p) => p.x).sort((m, n) => m - n), min, tooth: Math.abs(widths[0] - widths[widths.length - 1]) };
+}
+// Interior splits: 2-4 pieces on the step grid (last piece takes the remainder on a 1/8" grid), ranked: passing first,
+// then largest min break, then roundest numbers, then pieces closest in size.
+function bbLayouts(bA, bB, interior, s, keep = 3) {
+  const E = 1e-6, out = [], st = s.step, lo = s.min_piece ?? 1.5, hi = s.max_piece;
+  const rec = (pieces, left, k) => {
+    if (pieces.length === k - 1) {
+      const last = Math.round(left * 8) / 8;
+      if (last < lo - E || last > hi + E || Math.abs(last - left) > E) return;
+      const all = [...pieces, last], sm = bbSeams([bA, ...all, bB]);
+      // Roundness: half-inch pieces are "round", whole inches a bit rounder. Spread: how far pieces are from 3" stock widths, plus unevenness.
+      const round = all.filter((p) => Math.abs(p * 2 - Math.round(p * 2)) < E).length * 2 + all.filter((p) => Math.abs(p - Math.round(p)) < E).length - all.length * 0.5;
+      const avg = interior / all.length, spread = all.reduce((a, p) => a + (p - avg) ** 2 + (p < 2 ? 4 : 0), 0) / all.length + Math.abs(all.length - 3) * 0.5;
+      out.push({ pieces: all, min: sm.min, pass: sm.min >= s.min_break - E, round, spread });
+      return;
+    }
+    for (let p = lo; p <= Math.min(hi, left - lo * (k - pieces.length - 1)) + E; p += st) rec([...pieces, p], left - p, k);
+  };
+  for (let k = 2; k <= 4; k++) rec([], interior, k);
+  // Anything that clears the target passes; among passes, roundest numbers then most even pieces, then the bigger break.
+  // (If nothing passes, the biggest break comes first.)
+  out.sort((x, y) => (y.pass - x.pass) || (x.pass ? (y.round - y.spread) - (x.round - x.spread) || (y.min - x.min) : (y.min - x.min) || (y.round - x.round)));
+  return out.slice(0, keep);
+}
+function bbParsePieces(txt) {
+  const v = String(txt || "").split(/[,|;]+/).map((t) => parseLen(t.trim())).filter((n) => n > 0);
+  return v.length ? v : null;
+}
 function bbCalc(inp, s) {
   const E = 1e-9, L = inp.length, W = inp.width, T = inp.thickness || s.std_thickness;
-  const long = Math.max(L, W), short = Math.min(L, W);
-  // Layers stack along the LONGEST side. Round up, then make sure there's at least the minimum overage.
-  let n = Math.ceil(long / s.layer - E);
-  if (n * s.layer < long + s.min_over - E) n += 1;
+  const long = Math.max(L, W), short = Math.min(L, W), N = Math.max(1, Math.round(inp.qty || 1));
+  const n = Math.ceil((long + s.oversize) / s.layer - E);               // layers stack along the long side
   const std = Math.abs(T - s.std_thickness) < 1e-6;
   const slice = std ? s.std_slice : T + s.flatten + s.kerf;
-  const sliceH = std ? s.std_slice : slice - s.kerf;
-  const g1L = Math.ceil(n * slice - E), g1W = Math.ceil(short + s.trim - E);
-  const q = Math.max(1, Math.round(inp.qty || 1));
-  const bf = (g1L * g1W * s.layer) / 144;
-  return { L, W, T, long, short, n, std, slice, sliceH, g1L, g1W, g1T: s.layer, g2L: n * s.layer, g2W: g1W, g2H: sliceH, q, bf, bfWaste: bf * (1 + s.waste_pct / 100), layer: s.layer, waste: s.waste_pct };
-}
-// Three to-scale drawings (SVG). Colors are fixed so they print the same on paper.
-function bbDrawings(r) {
-  const dim = (x1, y1, x2, y2, label, vertical) => {
-    const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
-    return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#222" stroke-width="1.2" marker-start="url(#bba)" marker-end="url(#bba)"/>
-      <text x="${vertical ? mx - 8 : mx}" y="${vertical ? my : my + 18}" font-size="15" font-weight="700" text-anchor="${vertical ? "end" : "middle"}" dominant-baseline="${vertical ? "middle" : "auto"}">${label}</text>`;
-  };
-  const defs = `<defs><marker id="bba" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#222"/></marker></defs>`;
-  const svg = (w, h, body) => `<svg viewBox="0 0 ${w} ${h}" width="100%" style="max-width:${w}px;display:block;margin:0 auto;background:#fff;border:1px solid #ccc;border-radius:8px" font-family="Arial,Helvetica,sans-serif" xmlns="http://www.w3.org/2000/svg">${defs}<rect width="${w}" height="${h}" fill="#fff"/>${body}</svg>`;
-  // 1. Glue-up #1 top view
-  const W1 = 720, sc1 = Math.min(560 / r.g1L, 230 / r.g1W), x0 = 110, y0 = 40, gw = r.g1L * sc1, gh = r.g1W * sc1;
-  let d1 = `<text x="${W1 / 2}" y="24" font-size="16" font-weight="700" text-anchor="middle">1 · Glue-up #1 (top view) – crosscut into ${r.n} slices @ ${f16(r.slice)}</text>
-    <rect x="${x0}" y="${y0}" width="${gw}" height="${gh}" fill="#e9d6b4" stroke="#222" stroke-width="2"/>`;
-  const strips = Math.max(3, Math.round(r.g1W / 3));
-  for (let i = 1; i < strips; i++) d1 += `<line x1="${x0}" y1="${y0 + (gh * i) / strips}" x2="${x0 + gw}" y2="${y0 + (gh * i) / strips}" stroke="#b89a6a" stroke-width="1"/>`;
-  const segW = r.slice * sc1, every = segW >= (r.n > 9 ? 22 : 14) ? 1 : segW >= 11 ? 2 : 5;
-  for (let i = 1; i <= r.n; i++) {
-    const x = x0 + i * segW;
-    if (x < x0 + gw - 0.5) d1 += `<line x1="${x}" y1="${y0 - 4}" x2="${x}" y2="${y0 + gh + 4}" stroke="#c00" stroke-width="1.4" stroke-dasharray="5 4"/>`;
-    if (i === 1 || i === r.n || (i % every === 0 && (every === 1 || (i !== 2 && i !== r.n - 1)))) d1 += `<text x="${x - segW / 2}" y="${y0 + gh / 2 + 5}" font-size="${Math.min(14, Math.max(9, segW * 0.8))}" font-weight="700" fill="#7a1010" text-anchor="middle">${i}</text>`;
+  const perPanel = Math.floor(s.g1_len / slice + E);
+  const g1W = short + s.oversize, g2L = n * s.layer;
+  const r = { L, W, T, long, short, N, n, std, slice, perPanel, g1W, g2L, g2W: g1W, g2H: slice, layer: s.layer, g1Len: s.g1_len,
+    trimLong: g2L - long, trimShort: g1W - short, waste: s.waste_pct, bordered: !!inp.bordered, extra: Math.max(0, parseInt(inp.extra) || 0) };
+  const strip = (w, sp, use) => ({ w, sp, use });
+  if (r.bordered) {
+    r.borderSp = inp.borderSp || "Walnut"; r.innerSp = inp.innerSp || "Cherry";
+    const half = s.oversize / 2;
+    r.bA = (parseLen(inp.borderA) || 1.5) + half; r.bB = (parseLen(inp.borderB) || 1) + half;
+    if (r.bB > r.bA) [r.bA, r.bB] = [r.bB, r.bA];                       // A is the wide border
+    r.finA = r.bA - half; r.finB = r.bB - half;
+    r.interior = g1W - r.bA - r.bB;
+    r.options = r.interior >= 2 ? bbLayouts(r.bA, r.bB, r.interior, s) : [];
+    const custom = bbParsePieces(inp.pieces);
+    r.customBad = custom && Math.abs(custom.reduce((a, b) => a + b, 0) - r.interior) > 0.01;
+    r.pieces = custom && !r.customBad ? custom : (r.options[Math.min(inp.pick || 0, r.options.length - 1)]?.pieces ?? null);
+    r.endRows = inp.endRows !== false;
+    if (r.pieces) {
+      r.strips = [strip(r.bA, r.borderSp, "border A"), ...r.pieces.map((p) => strip(p, r.innerSp, "interior")), strip(r.bB, r.borderSp, "border B")];
+      r.seam = bbSeams(r.strips.map((x) => x.w));
+    }
+    r.patRows = r.endRows ? n - 2 : n;
+    r.patSlices = N * r.patRows; r.patPanels = Math.ceil(r.patSlices / perPanel) + r.extra;
+    r.endSlices = r.endRows ? N * 2 : 0;
+    r.solidPanels = r.endRows ? Math.ceil(r.endSlices / perPanel) : 0;
+    const k = Math.ceil(g1W / s.solid_max - E); r.solidStrip = g1W / k; r.solidCount = k;
+    r.covered = Math.min(Math.floor((r.patPanels * perPanel) / r.patRows), r.endRows ? Math.floor((r.solidPanels * perPanel) / 2) : Infinity);
+  } else {
+    r.species = inp.wood || "";
+    r.panels = Math.ceil((N * n) / perPanel) + r.extra;
+    r.covered = Math.floor((r.panels * perPanel) / n);
   }
-  if (r.g1L - r.n * r.slice > 0.05) d1 += `<text x="${x0 + (r.n * r.slice + (r.g1L - r.n * r.slice) / 2) * sc1}" y="${y0 + gh + 16}" font-size="10" fill="#555" text-anchor="middle">offcut</text>`;
-  d1 += `<text x="${x0 + gw / 2}" y="${y0 + 16}" font-size="11" fill="#5a4320" text-anchor="middle">strips run lengthwise →</text>`;
-  d1 += dim(x0, y0 + gh + 26, x0 + gw, y0 + gh + 26, `${r.g1L}" long`) + dim(x0 - 16, y0, x0 - 16, y0 + gh, `${r.g1W}" wide`, true);
-  const H1 = y0 + gh + 56;
-  // 2. One slice, before and after rolling 90°
-  const sc2 = 46, a = r.slice * sc2, b = r.layer * sc2, H2 = 40 + Math.max(a, b) + 70;
-  const bx = 120, by = 50 + (Math.max(a, b) - b), ax = 450, ay = 50 + (Math.max(a, b) - a);
-  const d2 = `<text x="360" y="24" font-size="16" font-weight="700" text-anchor="middle">2 · One slice: roll it 90° onto its edge, end grain up</text>
-    <rect x="${bx}" y="${by}" width="${a}" height="${b}" fill="#e9d6b4" stroke="#222" stroke-width="2"/>
-    ${Array.from({ length: 5 }, (_, i) => `<line x1="${bx}" y1="${by + (b * (i + 1)) / 6}" x2="${bx + a}" y2="${by + (b * (i + 1)) / 6}" stroke="#b89a6a"/>`).join("")}
+  r.spares = r.covered - N;
+  // Strip cut list + lumber (each strip is g1_len long x layer thick).
+  const cut = [], bf = {};
+  const add = (sp, w, qty, use) => { if (!qty) return; const row = cut.find((c) => c.sp === sp && Math.abs(c.w - w) < 1e-6 && c.use === use); row ? (row.qty += qty) : cut.push({ sp, w, qty, use }); bf[sp] = (bf[sp] ?? 0) + (w * s.g1_len * s.layer * qty) / 144; };
+  if (r.bordered && r.pieces) {
+    add(r.borderSp, r.bA, r.patPanels, `Pattern border A (finishes ${f16(r.finA)})`);
+    r.pieces.forEach((p) => add(r.innerSp, p, r.patPanels, "Pattern interior"));
+    add(r.borderSp, r.bB, r.patPanels, `Pattern border B (finishes ${f16(r.finB)})`);
+    if (r.endRows) add(r.borderSp, r.solidStrip, r.solidCount * r.solidPanels, "Solid end-row panel");
+  } else if (!r.bordered) add(r.species || "Wood", g1W, r.panels, "Panel – any widths adding up to this");
+  r.cut = cut; r.bf = bf;
+  return r;
+}
+// Rows of glue-up #2 in order along the long side: E = solid border end row, A = slice as cut, B = flipped.
+function bbRows(r) {
+  return Array.from({ length: r.n }, (_, i) => {
+    if (!r.bordered) return { tag: "", strips: [{ w: r.g1W, sp: r.species }] };
+    if (r.endRows && (i === 0 || i === r.n - 1)) return { tag: "E", strips: [{ w: r.g1W, sp: r.borderSp }] };
+    const j = r.endRows ? i - 1 : i;
+    return j % 2 === 0 ? { tag: "A", strips: r.strips } : { tag: "B", strips: [...r.strips].reverse() };
+  });
+}
+const BB_DEFS = `<defs><marker id="bba" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#222"/></marker>
+  <pattern id="bbring" width="26" height="26" patternUnits="userSpaceOnUse"><path d="M13 3a10 10 0 1 0 .01 0M13 8a5 5 0 1 0 .01 0" fill="none" stroke="#000" stroke-opacity=".13" stroke-width="1"/></pattern>
+  <pattern id="bbgrain" width="40" height="6" patternUnits="userSpaceOnUse"><path d="M0 3 Q10 1 20 3 T40 3" fill="none" stroke="#000" stroke-opacity=".12"/></pattern>
+  <linearGradient id="bbshine" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".22"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity=".18"/></linearGradient></defs>`;
+const bbSvg = (w, h, body) => `<svg viewBox="0 0 ${w} ${Math.ceil(h)}" width="100%" style="max-width:${w}px;display:block;margin:0 auto;border:1px solid #ccc;border-radius:8px" font-family="Arial,Helvetica,sans-serif" xmlns="http://www.w3.org/2000/svg">${BB_DEFS}<rect width="${w}" height="${Math.ceil(h)}" fill="#fff"/>${body}</svg>`;
+const bbDim = (x1, y1, x2, y2, label, vertical) => `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#222" stroke-width="1.2" marker-start="url(#bba)" marker-end="url(#bba)"/>
+  <text x="${vertical ? (x1 + x2) / 2 - 8 : (x1 + x2) / 2}" y="${vertical ? (y1 + y2) / 2 : (y1 + y2) / 2 + 18}" font-size="15" font-weight="700" text-anchor="${vertical ? "end" : "middle"}" dominant-baseline="${vertical ? "middle" : "auto"}">${label}</text>`;
+// Draw rows (long side across x, strips stacked down y). clip = finished trim only.
+function bbRowsSvg(r, x0, y0, sc, { trimmed, labels }) {
+  const rows = bbRows(r), offL = trimmed ? r.trimLong / 2 : 0, offW = trimmed ? r.trimShort / 2 : 0;
+  const Lx = trimmed ? r.long : r.g2L, Wy = trimmed ? r.short : r.g1W;
+  let s = `<clipPath id="bbclip${trimmed ? 1 : 0}"><rect x="${x0}" y="${y0}" width="${Lx * sc}" height="${Wy * sc}"/></clipPath><g clip-path="url(#bbclip${trimmed ? 1 : 0})">`;
+  rows.forEach((row, i) => {
+    let y = y0 - offW * sc; const x = x0 + (i * r.layer - offL) * sc;
+    for (const st of row.strips) {
+      const [c] = bbColor(st.sp);
+      s += `<rect x="${x}" y="${y}" width="${r.layer * sc}" height="${st.w * sc}" fill="${c}" stroke="#2a1a10" stroke-opacity=".55" stroke-width="${trimmed ? 0.8 : 0.6}"/>`;
+      y += st.w * sc;
+    }
+  });
+  s += `<rect x="${x0}" y="${y0}" width="${Lx * sc}" height="${Wy * sc}" fill="url(#bbring)"/>${trimmed ? `<rect x="${x0}" y="${y0}" width="${Lx * sc}" height="${Wy * sc}" fill="url(#bbshine)"/>` : ""}</g>`;
+  if (labels) rows.forEach((row, i) => { if (row.tag) s += `<text x="${x0 + (i + 0.5) * r.layer * sc}" y="${y0 - 6}" font-size="${Math.min(12, r.layer * sc * 0.8)}" font-weight="700" text-anchor="middle" fill="${row.tag === "E" ? "#4a2e20" : row.tag === "A" ? "#0a5" : "#05a"}">${row.tag}</text>`; });
+  return s;
+}
+// 0. Rendering of the finished board (top view, end grain).
+function bbRender(r, title = true) {
+  const W0 = 720, sc = Math.min(560 / r.long, 300 / r.short), x0 = Math.max(90, (W0 - r.long * sc) / 2), y0 = title ? 44 : 14, h = r.short * sc;
+  return bbSvg(W0, y0 + h + 44, `${title ? `<text x="${W0 / 2}" y="26" font-size="17" font-weight="700" text-anchor="middle">Finished board – ${f16(r.long)} × ${f16(r.short)} × ${f16(r.T)}${r.bordered ? ` · ${esc(r.borderSp)} border, ${esc(r.innerSp)} interior` : r.species ? " · " + esc(r.species) : ""}</text>` : ""}
+    <rect x="${x0 + 5}" y="${y0 + 6}" width="${r.long * sc}" height="${h}" rx="6" fill="#000" opacity=".18"/>
+    ${bbRowsSvg(r, x0, y0, sc, { trimmed: true })}<rect x="${x0}" y="${y0}" width="${r.long * sc}" height="${h}" fill="none" stroke="#2a1a10" stroke-width="2"/>
+    ${bbDim(x0, y0 + h + 16, x0 + r.long * sc, y0 + h + 16, f16(r.long))}${bbDim(x0 - 14, y0, x0 - 14, y0 + h, f16(r.short), true)}`);
+}
+// 1. Glue-up #1 panel (pattern or solid): strips labeled, slice lines numbered.
+function bbPanelSvg(r, strips, title) {
+  const W0 = 720, sc = Math.min(560 / r.g1Len, 230 / r.g1W), x0 = 110, y0 = 56, gw = r.g1Len * sc, gh = r.g1W * sc;
+  let d = `<text x="${W0 / 2}" y="24" font-size="16" font-weight="700" text-anchor="middle">${title}</text>`;
+  let y = y0;
+  for (const st of strips) {
+    const [c, t] = bbColor(st.sp), h = st.w * sc;
+    d += `<rect x="${x0}" y="${y}" width="${gw}" height="${h}" fill="${c}" stroke="#222" stroke-width="1"/><rect x="${x0}" y="${y}" width="${gw}" height="${h}" fill="url(#bbgrain)"/>`;
+    if (h >= 11) d += `<text x="${x0 + 8}" y="${y + h / 2 + 4}" font-size="${Math.min(13, h * 0.7)}" font-weight="700" fill="${t}">${esc(st.sp)} ${f16(st.w)}</text>`;
+    y += h;
+  }
+  d += `<rect x="${x0}" y="${y0}" width="${gw}" height="${gh}" fill="none" stroke="#222" stroke-width="2"/>`;
+  const segW = r.slice * sc, every = segW >= (r.perPanel > 9 ? 22 : 14) ? 1 : segW >= 11 ? 2 : 5;
+  for (let i = 1; i <= r.perPanel; i++) {
+    const x = x0 + i * segW;
+    d += `<line x1="${x}" y1="${y0 - 4}" x2="${x}" y2="${y0 + gh + 4}" stroke="#c00" stroke-width="1.4" stroke-dasharray="5 4"/>`;
+    if (i === 1 || i === r.perPanel || (i % every === 0 && (every === 1 || (i !== 2 && i !== r.perPanel - 1)))) d += `<text x="${x - segW / 2}" y="${y0 - 8}" font-size="11" font-weight="700" fill="#7a1010" text-anchor="middle">${i}</text>`;
+  }
+  if (r.g1Len - r.perPanel * r.slice > 0.05) d += `<text x="${x0 + (r.perPanel * r.slice + (r.g1Len - r.perPanel * r.slice) / 2) * sc}" y="${y0 + gh + 16}" font-size="10" fill="#555" text-anchor="middle">offcut</text>`;
+  d += bbDim(x0, y0 + gh + 26, x0 + gw, y0 + gh + 26, `${f16(r.g1Len)} long · ${r.perPanel} slices @ ${f16(r.slice)}`) + bbDim(x0 - 16, y0, x0 - 16, y0 + gh, f16(r.g1W), true);
+  return bbSvg(W0, y0 + gh + 56, d);
+}
+// 2. One slice before/after rolling 90 degrees.
+function bbSliceSvg(r) {
+  const sc = 46, a = r.slice * sc, b = r.layer * sc, m = Math.max(a, b), bx = 120, by = 50 + (m - b), ax = 450, ay = 50 + (m - a);
+  return bbSvg(720, 40 + m + 70, `<text x="360" y="24" font-size="16" font-weight="700" text-anchor="middle">2 · One slice: roll it 90° onto its edge, end grain up</text>
+    <rect x="${bx}" y="${by}" width="${a}" height="${b}" fill="#e9d6b4" stroke="#222" stroke-width="2"/><rect x="${bx}" y="${by}" width="${a}" height="${b}" fill="url(#bbgrain)"/>
     <text x="${bx + a / 2}" y="${by - 8}" font-size="12" text-anchor="middle">as cut (side grain up)</text>
-    ${dim(bx, by + b + 18, bx + a, by + b + 18, f16(r.slice))}${dim(bx - 12, by, bx - 12, by + b, f16(r.layer), true)}
-    <path d="M${bx + a + 40},${50 + Math.max(a, b) / 2} q60,-60 120,0" fill="none" stroke="#c00" stroke-width="2.5" marker-end="url(#bba)"/>
-    <text x="${bx + a + 100}" y="${50 + Math.max(a, b) / 2 - 36}" font-size="14" font-weight="700" fill="#c00" text-anchor="middle">roll 90°</text>
-    <rect x="${ax}" y="${ay}" width="${b}" height="${a}" fill="#d9bf8f" stroke="#222" stroke-width="2"/>
-    ${Array.from({ length: 5 }, (_, i) => `<line x1="${ax + (b * (i + 1)) / 6}" y1="${ay}" x2="${ax + (b * (i + 1)) / 6}" y2="${ay + a}" stroke="#a7834f"/>`).join("")}
+    ${bbDim(bx, by + b + 18, bx + a, by + b + 18, f16(r.slice))}${bbDim(bx - 12, by, bx - 12, by + b, f16(r.layer), true)}
+    <path d="M${bx + a + 40},${50 + m / 2} q60,-60 120,0" fill="none" stroke="#c00" stroke-width="2.5" marker-end="url(#bba)"/>
+    <text x="${bx + a + 100}" y="${50 + m / 2 - 36}" font-size="14" font-weight="700" fill="#c00" text-anchor="middle">roll 90°</text>
+    <rect x="${ax}" y="${ay}" width="${b}" height="${a}" fill="#d9bf8f" stroke="#222" stroke-width="2"/><rect x="${ax}" y="${ay}" width="${b}" height="${a}" fill="url(#bbring)"/>
     <text x="${ax + b / 2}" y="${ay - 8}" font-size="12" font-weight="700" text-anchor="middle">END GRAIN UP</text>
-    ${dim(ax, ay + a + 18, ax + b, ay + a + 18, f16(r.layer) + " layer")}${dim(ax + b + 14, ay, ax + b + 14, ay + a, "", true)}
-    <text x="${ax + b + 22}" y="${ay + a / 2 + 5}" font-size="15" font-weight="700">${f16(r.sliceH)} tall</text>`;
-  // 3. Glue-up #2 top view with the final trim box
-  const sc3 = Math.min(560 / r.g2L, 260 / r.g2W), x3 = 110, y3 = 40, w3 = r.g2L * sc3, h3 = r.g2W * sc3;
-  let d3 = `<text x="360" y="24" font-size="16" font-weight="700" text-anchor="middle">3 · Glue-up #2 (top view) – ${r.n} layers along the long side</text>
-    <rect x="${x3}" y="${y3}" width="${w3}" height="${h3}" fill="#d9bf8f" stroke="#222" stroke-width="2"/>`;
-  for (let i = 1; i < r.n; i++) d3 += `<line x1="${x3 + i * r.layer * sc3}" y1="${y3}" x2="${x3 + i * r.layer * sc3}" y2="${y3 + h3}" stroke="#8a6a3a" stroke-width="1"/>`;
-  const tw = r.long * sc3, th = r.short * sc3, tx = x3 + (w3 - tw) / 2, ty = y3 + (h3 - th) / 2;
-  d3 += `<rect x="${tx}" y="${ty}" width="${tw}" height="${th}" fill="none" stroke="#d00" stroke-width="3"/>
-    <rect x="${tx + tw / 2 - 95}" y="${ty + th / 2 - 14}" width="190" height="26" rx="4" fill="#fff" stroke="#d00"/>
-    <text x="${tx + tw / 2}" y="${ty + th / 2 + 5}" font-size="16" font-weight="700" fill="#d00" text-anchor="middle">trim ${f16(r.long)} × ${f16(r.short)}</text>`;
-  d3 += dim(x3, y3 + h3 + 26, x3 + w3, y3 + h3 + 26, `${f16(r.g2L)} (${r.n} × ${f16(r.layer)})`) + dim(x3 - 16, y3, x3 - 16, y3 + h3, f16(r.g2W), true);
-  const H3 = y3 + h3 + 56;
-  return [svg(W1, H1, d1), svg(720, H2, d2), svg(720, H3, d3)];
+    ${bbDim(ax, ay + a + 18, ax + b, ay + a + 18, f16(r.layer) + " layer")}${bbDim(ax + b + 14, ay, ax + b + 14, ay + a, "", true)}
+    <text x="${ax + b + 22}" y="${ay + a / 2 + 5}" font-size="15" font-weight="700">${f16(r.g2H)} tall</text>`);
+}
+// 3. Glue-up #2 (untrimmed) with rows labeled and the red trim box.
+function bbG2Svg(r) {
+  const sc = Math.min(560 / r.g2L, 260 / r.g1W), x0 = 110, y0 = 52, w = r.g2L * sc, h = r.g1W * sc;
+  const tx = x0 + (r.trimLong / 2) * sc, ty = y0 + (r.trimShort / 2) * sc, tw = r.long * sc, th = r.short * sc;
+  return bbSvg(720, y0 + h + 56, `<text x="360" y="22" font-size="16" font-weight="700" text-anchor="middle">3 · Glue-up #2 (top view) – ${r.n} rows along the long side${r.bordered ? " (E = solid border, A = as cut, B = flipped)" : ""}</text>
+    ${bbRowsSvg(r, x0, y0, sc, { trimmed: false, labels: r.bordered })}<rect x="${x0}" y="${y0}" width="${w}" height="${h}" fill="none" stroke="#222" stroke-width="2"/>
+    <rect x="${tx}" y="${ty}" width="${tw}" height="${th}" fill="none" stroke="#e00" stroke-width="3"/>
+    <rect x="${tx + tw / 2 - 95}" y="${ty + th / 2 - 14}" width="190" height="26" rx="4" fill="#fff" stroke="#e00"/>
+    <text x="${tx + tw / 2}" y="${ty + th / 2 + 5}" font-size="16" font-weight="700" fill="#e00" text-anchor="middle">trim ${f16(r.long)} × ${f16(r.short)}</text>
+    ${bbDim(x0, y0 + h + 26, x0 + w, y0 + h + 26, `${f16(r.g2L)} (${r.n} × ${f16(r.layer)})`)}${bbDim(x0 - 16, y0, x0 - 16, y0 + h, f16(r.g1W), true)}`);
+}
+// Small to-scale preview of a layout option: rows A B A B with the seams.
+function bbOptionSvg(r, pieces) {
+  const strips = [{ w: r.bA, sp: r.borderSp }, ...pieces.map((p) => ({ w: p, sp: r.innerSp })), { w: r.bB, sp: r.borderSp }];
+  const sc = 150 / r.g1W, rw = 26; let s = "";
+  for (let i = 0; i < 6; i++) {
+    let y = 4; const list = i % 2 ? [...strips].reverse() : strips;
+    for (const st of list) { const [c] = bbColor(st.sp); s += `<rect x="${4 + i * rw}" y="${y}" width="${rw}" height="${st.w * sc}" fill="${c}" stroke="#222" stroke-width=".8"/>`; y += st.w * sc; }
+  }
+  return `<svg viewBox="0 0 ${8 + 6 * rw} 158" width="${8 + 6 * rw}" height="158" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#fff"/>${s}</svg>`;
+}
+function bbBreakBadge(r) {
+  if (!r.seam) return "";
+  const m = r.seam.min, ok = m >= (r.minBreak ?? 1.5) - 1e-6;
+  return `<span class="bb-badge ${ok ? "ok" : m < 1 ? "bad" : "warn"}">Seam break ${f16(m)} ${ok ? "✓ pass" : m < 1 ? "✗ fail" : "⚠ under target"}</span>`;
 }
 function bbSheetBody(r, inp) {
+  const big = (n, l) => `<div class="bb-num"><b>${n}</b><span>${l}</span></div>`;
+  const panelsTxt = r.bordered ? `${r.patPanels}${r.endRows ? ` + ${r.solidPanels}` : ""}` : r.panels;
+  const header = [inp.ref && `<b>${esc(inp.ref)}</b>`, inp.due && `Due ${esc(inp.due)}`, inp.wood && esc(inp.wood)].filter(Boolean).join(" · ");
   const rows = [
-    ["Final size", `${f16(r.L)} × ${f16(r.W)} × ${f16(r.T)} ${r.std ? "(standard)" : "<b>(custom thickness)</b>"}`],
-    ["Layers", `<b>${r.n}</b> × ${f16(r.layer)} = <b>${f16(r.g2L)}</b> along the ${f16(r.long)} side`],
-    ["Glue-up #1", `<b>${r.g1L}" L × ${r.g1W}" W × ${f16(r.g1T)}</b> (strips planed to ${f16(r.layer)})`],
-    ["Crosscut", `<b>${r.n} slices @ ${f16(r.slice)}</b>${r.std ? "" : ` (${f16(r.T)} + ${f16(0.25).replace('"', "")} flatten + ${f16(0.125).replace('"', "")} kerf)`}`],
-    ["Glue-up #2", `<b>${f16(r.g2L)} × ${f16(r.g2W)} × ${f16(r.g2H)}</b> (slices rolled 90°, end grain up)`],
-    ["Finish", `Flatten to <b>${f16(r.T)}</b>, square, trim to <b>${f16(r.long)} × ${f16(r.short)}</b>`],
-    ["Lumber", `${fmtN(r.bf, 1)} BF of ${f16(r.layer)} stock · <b>${fmtN(r.bfWaste, 1)} BF</b> with ${r.waste}% waste`],
+    ["Final size", `${f16(r.long)} × ${f16(r.short)} × ${f16(r.T)} ${r.std ? "(standard)" : "<b>(custom thickness)</b>"}`],
+    ["Layers", `<b>${r.n}</b> × ${f16(r.layer)} = <b>${f16(r.g2L)}</b> along the ${f16(r.long)} side${r.bordered && r.endRows ? ` (2 solid end rows + ${r.n - 2} pattern rows)` : ""}`],
+    ["Slice", `<b>${f16(r.slice)}</b>${r.std ? " (shop standard)" : ` (${f16(r.T)} + 1/4 flatten + 1/8 kerf)`} → <b>${r.perPanel} slices per ${f16(r.g1Len)} panel</b>`],
+    ["Glue-up #1", `<b>${f16(r.g1Len)} × ${f16(r.g1W)} × ${f16(r.layer)}</b> (${f16(r.short)} + 1/4)`],
+    ["Glue-up #2", `<b>${f16(r.g1W)} × ${f16(r.g2L)} × ${f16(r.g2H)}</b>`],
+    ["Trim", `Trim ${f16(r.trimShort)} off the width (${f16(r.trimShort / 2)} each side) and ${f16(r.trimLong)} off the length (${f16(r.trimLong / 2)} each end) → <b>${f16(r.long)} × ${f16(r.short)}</b>, flatten to <b>${f16(r.T)}</b>`],
   ];
-  const totals = r.q > 1 ? `<div class="bb-tot"><b>×${r.q} boards:</b> ${r.n * r.q} slices total · ${r.g1L * r.q}" of glue-up #1 (${r.q} × ${r.g1L}") · ${fmtN(r.bfWaste * r.q, 1)} BF with waste</div>` : "";
-  const [d1, d2, d3] = bbDrawings(r);
-  return `<div class="bb-head"><b>${esc(inp.ref || "End grain butcher block")}</b>${inp.wood ? ` · ${esc(inp.wood)}` : ""}${r.q > 1 ? ` · Qty ${r.q}` : ""}</div>
-    ${totals}<table class="bb-table">${rows.map(([k, v]) => `<tr><th>${k}</th><td>${v}</td></tr>`).join("")}</table>${r.q > 1 ? '<p class="bb-note">Numbers above are per board.</p>' : ""}
-    <ol class="bb-steps"><li>Plane strips to ${f16(r.layer)} thick. Glue up <b>glue-up #1: ${r.g1L}" × ${r.g1W}"</b>, strips running the long way.</li>
-      <li>Crosscut into <b>${r.n} slices at ${f16(r.slice)}</b> (drawing 1).</li>
-      <li>Roll every slice 90° onto its edge, end grain up (drawing 2).</li>
-      <li>Glue the ${r.n} slices side by side: <b>glue-up #2 ${f16(r.g2L)} × ${f16(r.g2W)} × ${f16(r.g2H)}</b>.</li>
-      <li>Flatten to ${f16(r.T)}, square it, trim to <b>${f16(r.long)} × ${f16(r.short)}</b> (red box, drawing 3).</li></ol>
-    <div class="bb-draw">${d1}</div><div class="bb-draw">${d2}</div><div class="bb-draw">${d3}</div>`;
+  if (r.bordered && r.pieces) rows.push(["Pattern panel", r.strips.map((x) => `${esc(x.sp)} ${f16(x.w)}`).join(" | ") + ` = ${f16(r.g1W)}`],
+    ["Finished border", `${f16(r.finA)} and ${f16(r.finB)} (tooth ${f16(r.seam.tooth)})`]);
+  const species = Object.keys(r.bf);
+  const steps = r.bordered && r.pieces ? [
+    `Mill all strips ${f16(r.g1Len)} long × ${f16(r.layer)} thick (cut list below).`,
+    `Glue up <b>${r.patPanels} pattern panel${r.patPanels === 1 ? "" : "s"}</b>: ${r.strips.map((x) => f16(x.w)).join(" | ")}, border A (${f16(r.bA)}) on one edge, border B (${f16(r.bB)}) on the other.`,
+    r.endRows ? `Glue up <b>${r.solidPanels} solid ${esc(r.borderSp)} panel${r.solidPanels === 1 ? "" : "s"}</b> (${r.solidCount} strips at ${f16(r.solidStrip)}, or any widths that add up to ${f16(r.g1W)}) for the end rows.` : null,
+    `Crosscut every panel into <b>${r.perPanel} slices at ${f16(r.slice)}</b>. Roll each slice 90°, end grain up.`,
+    `Lay out each board: ${r.endRows ? "solid end row, " : ""}A, B, A, B… ${r.endRows ? ", solid end row" : ""} (${r.n} rows). <b>B = the same slice flipped end for end</b>, so the wide border alternates sides and the seams break.`,
+    `Glue up <b>glue-up #2: ${f16(r.g1W)} × ${f16(r.g2L)} × ${f16(r.g2H)}</b>.`,
+    `Flatten to ${f16(r.T)}, trim to <b>${f16(r.long)} × ${f16(r.short)}</b>. Borders finish at ${f16(r.finA)} and ${f16(r.finB)}.`,
+  ].filter(Boolean) : [
+    `Mill strips ${f16(r.g1Len)} long × ${f16(r.layer)} thick, any widths adding up to <b>${f16(r.g1W)}</b>.`,
+    `Glue up <b>${r.panels} panel${r.panels === 1 ? "" : "s"}</b> (glue-up #1: ${f16(r.g1Len)} × ${f16(r.g1W)}).`,
+    `Crosscut into <b>${r.perPanel} slices at ${f16(r.slice)}</b> per panel. Roll each slice 90°, end grain up.`,
+    `Glue ${r.n} slices side by side per board: <b>glue-up #2 ${f16(r.g1W)} × ${f16(r.g2L)} × ${f16(r.g2H)}</b>.`,
+    `Flatten to ${f16(r.T)}, trim to <b>${f16(r.long)} × ${f16(r.short)}</b>.`,
+  ];
+  const drawings = [bbRender(r)];
+  if (!r.bordered || r.pieces) {
+    drawings.push(bbPanelSvg(r, r.bordered ? r.strips : [{ w: r.g1W, sp: r.species || "Wood" }], `1 · Glue-up #1${r.bordered ? " pattern panel" : ""} – ${r.perPanel} slices @ ${f16(r.slice)}`));
+    if (r.bordered && r.endRows) drawings.push(bbPanelSvg(r, Array.from({ length: r.solidCount }, () => ({ w: r.solidStrip, sp: r.borderSp })), `1b · Solid ${esc(r.borderSp)} panel for the end rows`));
+    drawings.push(bbSliceSvg(r), bbG2Svg(r));
+  }
+  return `${header ? `<div class="bb-head">${header}</div>` : ""}
+    <div class="bb-nums">${big(r.N, "boards ordered")}${big(panelsTxt, r.bordered && r.endRows ? "panels (pattern + solid)" : "panels")}${big(r.n, "layers per board")}${big(`${r.covered}`, `boards covered · ${r.spares >= 0 ? r.spares + " spare" + (r.spares === 1 ? "" : "s") : "short!"}`)}</div>
+    ${r.bordered && !r.pieces ? `<p class="bb-warn">${r.customBad ? `Interior pieces must add up to ${f16(r.interior)}.` : "No interior layout fits. Check the border sizes."}</p>` : ""}
+    ${r.bordered && r.seam ? `<p>${bbBreakBadge(r)} <span class="bb-note">A seams ${r.seam.a.map((x) => f16(x)).join(", ")} · B seams ${r.seam.b.map((x) => f16(x)).join(", ")} · target ${f16(r.minBreak ?? 1.5)}</span></p>` : ""}
+    <table class="bb-table">${rows.map(([k, v]) => `<tr><th>${k}</th><td>${v}</td></tr>`).join("")}</table>
+    <ol class="bb-steps">${steps.map((x) => `<li>${x}</li>`).join("")}</ol>
+    ${r.cut.length ? `<table class="bb-table bb-cut"><tr><th>Species</th><th>Width</th><th>Qty</th><th>Use</th></tr>${r.cut.map((c) => `<tr><td>${esc(c.sp)}</td><td><b>${f16(c.w)}</b></td><td><b>${c.qty}</b></td><td>${esc(c.use)}</td></tr>`).join("")}</table>
+    <p class="bb-note">Every strip ${f16(r.g1Len)} long × ${f16(r.layer)} thick. Lumber: ${species.map((sp) => `<b>${esc(sp)} ${fmtN(r.bf[sp], 1)} BF net → ${fmtN(r.bf[sp] * (1 + r.waste / 100), 0)} BF to pull</b>`).join(" · ")} (8/4, ${r.waste}% waste).</p>` : ""}
+    ${inp.notes ? `<div class="bb-notes"><b>Notes / engraving / holds:</b> ${esc(inp.notes)}</div>` : ""}
+    ${drawings.map((d) => `<div class="bb-draw">${d}</div>`).join("")}`;
 }
-const BB_CSS = `.bb-head{font-size:1.15em;margin:0 0 8px}.bb-tot{border:2px solid #000;padding:6px 10px;margin:0 0 10px;display:inline-block}
-  .bb-table{width:100%;border-collapse:collapse;margin:0 0 6px}.bb-table th{text-align:left;width:7.5em;vertical-align:top;padding:6px 8px 6px 0;border-bottom:1px solid #bbb;white-space:nowrap}
-  .bb-table td{padding:6px 0;border-bottom:1px solid #bbb}.bb-steps{margin:10px 0 12px 1.2em;padding:0}.bb-steps li{margin:3px 0}.bb-note{font-size:.85em;color:#555;margin:0 0 8px}
-  .bb-draw{margin:0 0 14px;break-inside:avoid}.bb-big{font-size:1.35em}.bb-big .bb-table th,.bb-big .bb-table td{padding:10px 8px 10px 0}`;
+const BB_CSS = `.bb-head{font-size:1.15em;margin:0 0 8px}.bb-nums{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:0 0 10px}
+  .bb-num{border:2px solid #000;border-radius:8px;padding:6px;text-align:center}.bb-num b{display:block;font-size:1.7em;line-height:1.1}.bb-num span{font-size:.75em}
+  .bb-table{width:100%;border-collapse:collapse;margin:0 0 8px}.bb-table th{text-align:left;width:8em;vertical-align:top;padding:6px 8px 6px 0;border-bottom:1px solid #bbb;white-space:nowrap}
+  .bb-table td{padding:6px 4px 6px 0;border-bottom:1px solid #bbb}.bb-cut th{width:auto}.bb-steps{margin:10px 0 12px 1.2em;padding:0}.bb-steps li{margin:3px 0}.bb-note{font-size:.85em;color:#444}
+  .bb-badge{display:inline-block;padding:3px 8px;border-radius:6px;font-weight:700;border:2px solid}.bb-badge.ok{color:#075;border-color:#075}.bb-badge.warn{color:#a60;border-color:#a60}.bb-badge.bad{color:#c00;border-color:#c00}
+  .bb-warn{color:#c00;font-weight:700}.bb-notes{border:2px dashed #a60;padding:6px 10px;margin:8px 0}
+  .bb-draw{margin:0 0 14px;break-inside:avoid}.bb-big{font-size:1.35em}.bb-big .bb-table th,.bb-big .bb-table td{padding:10px 8px 10px 0}
+  .bb-opts{display:flex;gap:8px;flex-wrap:wrap}.bb-opt{border:2px solid #ccc;border-radius:10px;padding:6px;background:#fff;color:#000;cursor:pointer;text-align:center;font-size:.85em}
+  .bb-opt.on{border-color:#0a5;box-shadow:0 0 0 2px #0a53}`;
 function bbPrint(r, inp, big) {
-  const html = `<!doctype html><html><head><meta charset="utf-8"><title>Build sheet – ${esc(inp.ref || "Butcher block")}</title><style>
+  const html = `<!doctype html><html><head><meta charset="utf-8"><title>Job sheet – ${esc(inp.ref || "Butcher block")}</title><style>
     @page{margin:.45in}body{font:12pt/1.35 -apple-system,"Segoe UI",Arial,sans-serif;color:#000;background:#fff;margin:0}${BB_CSS}
     h1{font-size:20pt;margin:0 0 2px}.meta{color:#444;margin:0 0 10px}</style></head><body class="${big ? "bb-big" : ""}">
-    <h1>🪵 End Grain Butcher Block – Build Sheet</h1><div class="meta">${new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })} · Montana Block Co.</div>
+    <h1>🪵 End Grain Butcher Block – Job Sheet</h1><div class="meta">${new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })} · Montana Block Co.</div>
     ${bbSheetBody(r, inp)}</body></html>`;
   const f = document.createElement("iframe");
   f.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0";
@@ -3532,18 +3690,27 @@ function bbPrint(r, inp, big) {
 // Open the calculator. `saved` = a build_sheets row to view (uses the settings it was saved with).
 async function bbOpen(saved, preset = {}) {
   const s = saved ? { ...BB_DEFAULTS, ...saved.settings } : await bbSettings(true);
-  const v = saved?.inputs ?? { ref: preset.ref ?? "", length: "", width: "", thickness: "2", qty: "1", wood: "", ...preset };
-  let big = false, cur = null;
+  const v = saved?.inputs ?? { ref: "", length: "", width: "", thickness: "2", qty: "1", wood: "", bordered: false, borderSp: "Walnut", innerSp: "Cherry", borderA: "1-1/2", borderB: "1", endRows: true, pieces: "", extra: "0", due: "", notes: "", ...preset };
+  let big = false, cur = null, pick = saved?.inputs?.pick ?? 0;
+  const inpt = (name, label, val, extra = "") => `<div ${extra}><label>${label}</label><input name="${name}" value="${esc(val ?? "")}"></div>`;
   sheet(`<div class="row between"><h2 style="margin:0">🪵 End Grain Butcher Block</h2><button class="btn sm" data-close>Close</button></div>
     <style>${BB_CSS}</style>
     ${saved ? `<p class="small muted" style="margin:4px 0 8px">Saved ${new Date(saved.created_at).toLocaleDateString()} by ${esc(nameOf(saved.created_by))}. Uses the shop settings from when it was saved.</p>` : ""}
     <form id="bbf" class="grid2" style="margin-top:8px" onsubmit="return false">
-      <div style="grid-column:1/-1"><label>Order # / customer</label><input name="ref" value="${esc(v.ref ?? "")}" placeholder="e.g. #3812 – Smith (optional)"></div>
-      <div><label>Finished length (in)</label><input name="length" inputmode="decimal" value="${esc(v.length ?? "")}" placeholder="e.g. 37-1/2"></div>
-      <div><label>Finished width (in)</label><input name="width" inputmode="decimal" value="${esc(v.width ?? "")}" placeholder="e.g. 22"></div>
-      <div><label>Finished thickness (in)</label><input name="thickness" inputmode="decimal" value="${esc(v.thickness ?? "2")}"></div>
-      <div><label>Quantity</label><input name="qty" inputmode="numeric" value="${esc(v.qty ?? "1")}"></div>
-      <div style="grid-column:1/-1"><label>Wood / pattern</label><input name="wood" value="${esc(v.wood ?? "")}" placeholder="e.g. Walnut w/ maple border (optional)"></div>
+      ${inpt("ref", "Order # / customer", v.ref, 'style="grid-column:1/-1"')}
+      ${inpt("length", "Finished length (in)", v.length)}${inpt("width", "Finished width (in)", v.width)}
+      ${inpt("thickness", "Finished thickness (in)", v.thickness)}${inpt("qty", "Boards", v.qty)}
+      <div style="grid-column:1/-1"><label>Pattern</label><div class="chips" id="bbmode"><button type="button" class="chip ${v.bordered ? "" : "active"}" data-m="0">Plain / one wood</button><button type="button" class="chip ${v.bordered ? "active" : ""}" data-m="1">Border + interior</button></div></div>
+      <div id="bbplain" style="grid-column:1/-1;${v.bordered ? "display:none" : ""}"><label>Wood</label><input name="wood" value="${esc(v.wood ?? "")}" placeholder="e.g. Walnut"></div>
+      <div id="bbbord" class="grid2" style="grid-column:1/-1;${v.bordered ? "" : "display:none"}">
+        ${inpt("borderSp", "Border wood", v.borderSp)}${inpt("innerSp", "Interior wood", v.innerSp)}
+        ${inpt("borderA", "Wide border, finished (in)", v.borderA)}${inpt("borderB", "Narrow border, finished (in)", v.borderB)}
+        <div style="grid-column:1/-1"><label class="row" style="gap:6px;align-items:center"><input type="checkbox" name="endRows" ${v.endRows !== false ? "checked" : ""} style="width:auto"> Solid border end rows</label></div>
+        <div style="grid-column:1/-1"><label>Interior layout (tap one)</label><div id="bbopts" class="bb-opts"></div>
+          <input name="pieces" value="${esc(v.pieces ?? "")}" placeholder="…or type your own pieces, e.g. 3-1/2, 4, 2" style="margin-top:6px"></div>
+      </div>
+      ${inpt("extra", "Extra panels (optional)", v.extra)}${inpt("due", "Due date (optional)", v.due)}
+      ${inpt("notes", "Notes: engraving, holds (optional)", v.notes, 'style="grid-column:1/-1"')}
     </form>
     <div class="row wrap" style="gap:8px;margin:10px 0">
       <button class="btn sm" id="bbbig">🔍 Big print</button><button class="btn sm" id="bbprint">🖨 Print</button>
@@ -3551,25 +3718,35 @@ async function bbOpen(saved, preset = {}) {
       ${can("admin") && !saved ? '<button class="btn sm" id="bbset">⚙ Shop settings</button>' : ""}</div>
     <div id="bbout" class="calc-out" style="background:#fff;color:#000"></div>`, (el, close) => {
     const $ = (q) => el.querySelector(q);
+    let bordered = !!v.bordered;
     const run = () => {
       const f = formData($("#bbf"));
-      const inp = { ...f, length: parseLen(f.length), width: parseLen(f.width), thickness: parseLen(f.thickness) || s.std_thickness, qty: parseInt(f.qty) || 1 };
-      if (!(inp.length > 0 && inp.width > 0 && inp.thickness > 0)) { cur = null; $("#bbout").innerHTML = '<span class="muted">Enter the finished length and width. 37.5 or 37-1/2 both work.</span>'; return; }
-      cur = { r: bbCalc(inp, s), inp, raw: f };
-      $("#bbout").innerHTML = `<div class="${big ? "bb-big" : ""}">${bbSheetBody(cur.r, inp)}</div>`;
+      const inp = { ...f, bordered, pick, length: parseLen(f.length), width: parseLen(f.width), thickness: parseLen(f.thickness) || s.std_thickness, qty: parseInt(f.qty) || 1 };
+      if (!(inp.length > 0 && inp.width > 0 && inp.thickness > 0)) { cur = null; $("#bbout").innerHTML = '<span class="muted">Enter the finished length and width. 37.5 or 37-1/2 both work.</span>'; $("#bbopts").innerHTML = ""; return; }
+      const r = bbCalc(inp, s); r.minBreak = s.min_break;
+      cur = { r, inp, raw: { ...f, bordered, pick } };
+      if (bordered) {
+        $("#bbopts").innerHTML = r.options.length ? r.options.map((o, i) => `<button type="button" class="bb-opt ${!bbParsePieces(f.pieces) && i === pick ? "on" : ""}" data-o="${i}">${bbOptionSvg(r, o.pieces)}<div>${o.pieces.map((p) => f16(p, "")).join(" | ")}</div><div><b style="color:${o.pass ? "#075" : o.min < 1 ? "#c00" : "#a60"}">break ${f16(o.min)}</b></div></button>`).join("") : '<span class="small muted">No layout fits these borders.</span>';
+        $("#bbopts").querySelectorAll("[data-o]").forEach((b) => (b.onclick = () => { pick = +b.dataset.o; $("#bbf").pieces.value = ""; run(); }));
+      }
+      $("#bbout").innerHTML = `<div class="${big ? "bb-big" : ""}">${bbSheetBody(r, inp)}</div>`;
     };
-    $("#bbf").addEventListener("input", run);
+    $("#bbf").addEventListener("input", run); $("#bbf").addEventListener("change", run);
+    el.querySelectorAll("#bbmode [data-m]").forEach((b) => (b.onclick = () => {
+      bordered = b.dataset.m === "1"; el.querySelectorAll("#bbmode .chip").forEach((c) => c.classList.toggle("active", c === b));
+      $("#bbplain").style.display = bordered ? "none" : ""; $("#bbbord").style.display = bordered ? "" : "none"; run();
+    }));
     $("#bbbig").onclick = () => { big = !big; $("#bbbig").classList.toggle("primary", big); run(); };
     $("#bbprint").onclick = () => cur ? bbPrint(cur.r, cur.inp, big) : toast("Enter a size first");
-    $("#bbsave")?.addEventListener("click", () => cur ? bbSave(cur, s, saved) : toast("Enter a size first"));
-    $("#bbset")?.addEventListener("click", () => bbEditSettings(s, () => { close(); bbOpen(null, formData($("#bbf"))); }));
+    $("#bbsave")?.addEventListener("click", () => cur ? bbSave(cur, s) : toast("Enter a size first"));
+    $("#bbset")?.addEventListener("click", () => bbEditSettings(s, () => { close(); bbOpen(null, { ...formData($("#bbf")), bordered }); }));
     run();
   });
 }
-async function bbSave(cur, s, saved) {
+async function bbSave(cur, s) {
   const { data: jobs } = await sb.from("jobs").select("id, title, customer").neq("status", "Complete").is("archived_at", null).order("created_at", { ascending: false }).limit(150);
   const ref = (cur.raw.ref.match(/#\s?\d{3,6}/)?.[0] ?? "").replace(/\s/g, "");
-  sheet(`<h2 style="margin:0 0 8px">Save build sheet</h2>
+  sheet(`<h2 style="margin:0 0 8px">Save job sheet</h2>
     <form id="bbsf" class="stack">
       <div><label>Attach to a job</label><select name="job"><option value="">— none —</option>${(jobs ?? []).map((j) => `<option value="${j.id}">${esc(j.title)}${j.customer ? " · " + esc(j.customer) : ""}</option>`).join("")}</select></div>
       <div><label>…and/or an order #</label><input name="order" value="${esc(ref)}" placeholder="#3812"></div>
@@ -3579,15 +3756,16 @@ async function bbSave(cur, s, saved) {
       e.preventDefault();
       const f = formData(e.target), order = f.order ? "#" + f.order.replace(/[^\d]/g, "") : null;
       if (!f.job && !order) return toast("Pick a job or enter an order #");
-      const r = cur.r, title = `${f16(r.L)} × ${f16(r.W)} × ${f16(r.T)}${r.q > 1 ? ` ×${r.q}` : ""}${cur.raw.wood ? " · " + cur.raw.wood : ""}`;
-      const { error } = await sb.from("build_sheets").insert({ job_id: f.job || null, order_ref: order, title, inputs: cur.raw, settings: s, created_by: state.profile.id });
+      const r = cur.r, title = `${r.N > 1 ? r.N + " × " : ""}${f16(r.long)} × ${f16(r.short)} × ${f16(r.T)}${r.bordered ? ` · ${r.borderSp}/${r.innerSp}` : r.species ? " · " + r.species : ""}`;
+      const { error } = await sb.from("build_sheets").insert({ job_id: f.job || null, order_ref: order, title, inputs: { ...cur.raw, pieces: cur.raw.pieces || (r.pieces ?? []).map((p) => f16(p, "")).join(", ") }, settings: s, created_by: state.profile.id });
       if (error) return toast(error.message);
-      log("build_sheet_saved", "job", f.job || null, { order, title }); toast("Build sheet saved"); close();
+      log("build_sheet_saved", "job", f.job || null, { order, title }); toast("Job sheet saved"); close();
     };
   });
 }
 function bbEditSettings(s, after) {
-  const F = [["layer", "Layer width"], ["std_thickness", "Standard thickness"], ["std_slice", "Standard slice (for standard thickness)"], ["flatten", "Flattening allowance"], ["kerf", "Saw kerf"], ["min_over", "Minimum overage on layers"], ["trim", "Glue-up #1 trim margin (short side)"]];
+  const F = [["layer", "Layer size"], ["g1_len", "Glue-up #1 panel length"], ["oversize", "Glue-up oversize"], ["std_thickness", "Standard thickness"], ["std_slice", "Standard slice (standard thickness)"],
+    ["flatten", "Flattening allowance"], ["kerf", "Saw kerf"], ["step", "Strip increment"], ["min_break", "Minimum seam break"], ["min_piece", "Narrowest interior piece"], ["max_piece", "Widest interior piece"], ["solid_max", "Widest strip in solid end-row panels"]];
   sheet(`<h2 style="margin:0 0 8px">⚙ Butcher block shop settings</h2><form id="bbset" class="stack">
     ${F.map(([k, l]) => `<div><label>${l} (in)</label><input name="${k}" inputmode="decimal" value="${f16(s[k], "")}"></div>`).join("")}
     <div><label>Lumber waste %</label><input name="waste_pct" inputmode="numeric" value="${s.waste_pct}"></div>
@@ -3595,7 +3773,7 @@ function bbEditSettings(s, after) {
     el.querySelector("#bbset").onsubmit = async (e) => {
       e.preventDefault();
       const f = formData(e.target), val = {};
-      for (const [k] of F) { const n = parseLen(f[k]); if (!(n >= 0)) return toast("Check the numbers"); val[k] = n; }
+      for (const [k] of F) { const n = parseLen(f[k]); if (!(n > 0)) return toast("Check the numbers"); val[k] = n; }
       val.waste_pct = parseFloat(f.waste_pct) || 0;
       const { error } = await sb.from("calc_settings").upsert({ key: "butcher_block", value: val, updated_by: state.profile.id, updated_at: new Date().toISOString() });
       if (error) return toast(error.message);
@@ -3603,12 +3781,12 @@ function bbEditSettings(s, after) {
     };
   });
 }
-// Build sheets saved to a job (job id) and/or an order (#1234): list them inside the job or order view.
+// Job sheets saved to a job (job id) and/or an order (#1234): list them inside the job or order view.
 async function fillBuildSheets(el, { jobId, orderRef }) {
   if (!el) return;
   const ors = [jobId ? `job_id.eq.${jobId}` : null, orderRef ? `order_ref.eq."${orderRef}"` : null].filter(Boolean).join(",");
   const { data } = await sb.from("build_sheets").select("*").or(ors).order("created_at", { ascending: false });
-  if (!(data ?? []).length) { el.innerHTML = '<p class="small muted" style="margin:0">None yet. Make one in Ask → Calculators.</p>'; return; }
+  if (!(data ?? []).length) { el.innerHTML = '<p class="small muted" style="margin:0">None yet. Tap + New, or use Ask → Calculators.</p>'; return; }
   el.innerHTML = `<div class="list">${data.map((b) => `<div class="item row between" data-bb="${b.id}"><span>📐 ${esc(b.title)}</span><span class="small muted">${fmtDate(b.created_at.slice(0, 10))}</span></div>`).join("")}</div>`;
   el.querySelectorAll("[data-bb]").forEach((d) => (d.onclick = () => bbOpen(data.find((b) => b.id === d.dataset.bb))));
 }
@@ -3617,7 +3795,7 @@ function renderCalcs(el) {
   el.innerHTML = `
     <div class="card calc-card">
       <h3 class="calc-title">🪵 End Grain Butcher Block</h3>
-      <p class="small" style="margin:0 0 10px;text-align:center">Finished size → layers, glue-up #1, crosscut, glue-up #2 and finish, with drawings. Print it or save it to a job or order.</p>
+      <p class="small" style="margin:0 0 10px;text-align:center">Finished size → a full job sheet: layers, panels, border/interior layout with seam check, strip cut list, lumber, and a rendering of the finished board. Print it or save it to a job or order.</p>
       <div class="row" style="justify-content:center"><button class="btn primary" id="bbopen">Open build sheet calculator</button></div>
     </div>
     <div class="card calc-card">
