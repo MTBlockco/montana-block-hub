@@ -3413,8 +3413,8 @@ const EPOXY_RATES = [
 // Procedure: project doc claude/butcher-block-job-sheet-procedure.md (Dec 9, 2026).
 // Plain or bordered (border + interior, A/B rows with broken seams). Shop constants in calc_settings (admins edit);
 // saved sheets in build_sheets (attached to a job or an order #).
-const BB_DEFAULTS = { layer: 1.6875, g1_len: 51, oversize: 0.25, flatten: 0.25, kerf: 0.125, std_thickness: 2, std_slice: 2.3125,
-  step: 0.5, min_break: 1.5, min_piece: 1.5, max_piece: 6, solid_max: 3.5, waste_pct: 30 };
+const BB_DEFAULTS = { layer: 1.6875, g1_len: 51, oversize: 0.25, flatten: 0.25, kerf: 0.125, std_thickness: 2, std_slice: 2.1875, rip_over: 0.125, rip_sizes: "4, 3, 2, 1-1/2, 1, 1/2",
+  step: 0.5, min_break: 1.5, min_piece: 1.5, max_piece: 6, solid_max: 4, waste_pct: 30 };
 let bbSettingsCache = null;
 async function bbSettings(force) {
   if (bbSettingsCache && !force) return bbSettingsCache;
@@ -3440,8 +3440,39 @@ function bbSeams(widths) {
 }
 // Interior splits: 2-4 pieces on the step grid (last piece takes the remainder on a 1/8" grid), ranked: passing first,
 // then largest min break, then roundest numbers, then pieces closest in size.
+const bbRipSizes = (s) => (bbParsePieces(s.rip_sizes) ?? [4, 3, 2, 1.5, 1, 0.5]).sort((a, b) => b - a);
 function bbLayouts(bA, bB, interior, s, keep = 3) {
   const E = 1e-6, out = [], st = s.step, lo = s.min_piece ?? 1.5, hi = s.max_piece;
+  const score = (all) => {
+    const sm = bbSeams([bA, ...all, bB]), avg = interior / all.length;
+    return { pieces: all, min: sm.min, pass: sm.min >= s.min_break - E,
+      round: all.filter((p) => Math.abs(p - Math.round(p)) < E).length - all.length * 0.5,
+      spread: all.reduce((a, p) => a + (p - avg) ** 2, 0) / all.length + Math.abs(all.length - 3) * 0.5 };
+  };
+  // 1) The shop's standard rip sizes (4, 3, 2, 1-1/2 …), 2–4 pieces that add up exactly.
+  // Wide boards need more pieces: as few as the widest standard rip allows, plus up to 2 more. Capped so it stays fast.
+  const std = bbRipSizes(s).filter((p) => p >= lo - E && p <= hi + E);
+  const minK = Math.max(2, Math.ceil(interior / (std[0] || 4) - E)), maxK = Math.min(minK + 2, 12);
+  // Combinations first (sizes in descending order), then orderings of each combination.
+  const combos = [];
+  const recC = (pieces, left, from) => {
+    if (Math.abs(left) < E) { if (pieces.length >= minK) combos.push(pieces); return; }
+    if (pieces.length >= maxK || left < lo - E || combos.length > 4000) return;
+    for (let i = from; i < std.length; i++) if (std[i] <= left + E) recC([...pieces, std[i]], left - std[i], i);
+  };
+  recC([], interior, 0);
+  const nextPerm = (a) => { let i = a.length - 2; while (i >= 0 && a[i] >= a[i + 1]) i--; if (i < 0) return false;
+    let j = a.length - 1; while (a[j] <= a[i]) j--; [a[i], a[j]] = [a[j], a[i]];
+    for (let l = i + 1, h = a.length - 1; l < h; l++, h--) [a[l], a[h]] = [a[h], a[l]]; return true; };
+  let budget = 400000;
+  for (const c of combos) {
+    const a = [...c].sort((x, y) => x - y); let per = 0;
+    do { out.push({ ...score([...a]), std: true }); } while (++per < 3000 && --budget > 0 && nextPerm(a));
+    if (budget <= 0) break;
+  }
+  const rank = (x, y) => (y.pass - x.pass) || (y.std - x.std) || (x.pass ? (y.round - y.spread) - (x.round - x.spread) || (y.min - x.min) : (y.min - x.min) || (y.round - x.round));
+  if (out.filter((o) => o.pass).length >= keep) { const seen = new Set(); return out.sort(rank).filter((o) => { const k = o.pieces.join("|"); return seen.has(k) ? false : seen.add(k); }).slice(0, keep); }
+  // 2) Not enough standard layouts pass: also try any sizes on the strip-increment grid (standard ones still rank first).
   const rec = (pieces, left, k) => {
     if (pieces.length === k - 1) {
       const last = Math.round(left * 8) / 8;
@@ -3450,16 +3481,16 @@ function bbLayouts(bA, bB, interior, s, keep = 3) {
       // Roundness: half-inch pieces are "round", whole inches a bit rounder. Spread: how far pieces are from 3" stock widths, plus unevenness.
       const round = all.filter((p) => Math.abs(p * 2 - Math.round(p * 2)) < E).length * 2 + all.filter((p) => Math.abs(p - Math.round(p)) < E).length - all.length * 0.5;
       const avg = interior / all.length, spread = all.reduce((a, p) => a + (p - avg) ** 2 + (p < 2 ? 4 : 0), 0) / all.length + Math.abs(all.length - 3) * 0.5;
-      out.push({ pieces: all, min: sm.min, pass: sm.min >= s.min_break - E, round, spread });
+      out.push({ pieces: all, min: sm.min, pass: sm.min >= s.min_break - E, round, spread, std: false });
       return;
     }
     for (let p = lo; p <= Math.min(hi, left - lo * (k - pieces.length - 1)) + E; p += st) rec([...pieces, p], left - p, k);
   };
-  for (let k = 2; k <= 4; k++) rec([], interior, k);
-  // Anything that clears the target passes; among passes, roundest numbers then most even pieces, then the bigger break.
-  // (If nothing passes, the biggest break comes first.)
-  out.sort((x, y) => (y.pass - x.pass) || (x.pass ? (y.round - y.spread) - (x.round - x.spread) || (y.min - x.min) : (y.min - x.min) || (y.round - x.round)));
-  return out.slice(0, keep);
+  if (interior <= 24) for (let k = 2; k <= 4; k++) rec([], interior, k);
+  // Anything that clears the target passes; standard rips first; then roundest/most even; then the bigger break.
+  const seen = new Set();
+  return out.map((o) => ({ ...o, std: o.std || o.pieces.every((p) => std.some((q) => Math.abs(q - p) < E)) })).sort(rank)
+    .filter((o) => { const k = o.pieces.join("|"); return seen.has(k) ? false : seen.add(k); }).slice(0, keep);
 }
 function bbParsePieces(txt) {
   const v = String(txt || "").split(/[,|;]+/).map((t) => parseLen(t.trim())).filter((n) => n > 0);
@@ -3496,7 +3527,9 @@ function bbCalc(inp, s) {
     r.patSlices = N * r.patRows; r.patPanels = Math.ceil(r.patSlices / perPanel) + r.extra;
     r.endSlices = r.endRows ? N * 2 : 0;
     r.solidPanels = r.endRows ? Math.ceil(r.endSlices / perPanel) : 0;
-    const k = Math.ceil(g1W / s.solid_max - E); r.solidStrip = g1W / k; r.solidCount = k;
+    { const sizes = bbRipSizes(s).filter((p) => p <= s.solid_max + E), list = []; let left = Math.floor((g1W + E) * 2) / 2;
+      for (const p of sizes) while (left >= p - E) { list.push(p); left -= p; }
+      list[list.length - 1] += g1W - list.reduce((a, b) => a + b, 0); r.solidStrips = list; }
     r.covered = Math.min(Math.floor((r.patPanels * perPanel) / r.patRows), r.endRows ? Math.floor((r.solidPanels * perPanel) / 2) : Infinity);
   } else {
     r.species = inp.wood || "";
@@ -3506,12 +3539,13 @@ function bbCalc(inp, s) {
   r.spares = r.covered - N;
   // Strip cut list + lumber (each strip is g1_len long x layer thick).
   const cut = [], bf = {};
-  const add = (sp, w, qty, use) => { if (!qty) return; const row = cut.find((c) => c.sp === sp && Math.abs(c.w - w) < 1e-6 && c.use === use); row ? (row.qty += qty) : cut.push({ sp, w, qty, use }); bf[sp] = (bf[sp] ?? 0) + (w * s.g1_len * s.layer * qty) / 144; };
+  r.ripOver = s.rip_over; r.ripSizesTxt = s.rip_sizes;
+  const add = (sp, w, qty, use) => { if (!qty) return; const row = cut.find((c) => c.sp === sp && Math.abs(c.w - w) < 1e-6 && c.use === use); row ? (row.qty += qty) : cut.push({ sp, w, rip: w + s.rip_over, qty, use }); bf[sp] = (bf[sp] ?? 0) + ((w + s.rip_over) * s.g1_len * s.layer * qty) / 144; };
   if (r.bordered && r.pieces) {
     add(r.borderSp, r.bA, r.patPanels, `Pattern border A (finishes ${f16(r.finA)})`);
     r.pieces.forEach((p) => add(r.innerSp, p, r.patPanels, "Pattern interior"));
     add(r.borderSp, r.bB, r.patPanels, `Pattern border B (finishes ${f16(r.finB)})`);
-    if (r.endRows) add(r.borderSp, r.solidStrip, r.solidCount * r.solidPanels, "Solid end-row panel");
+    if (r.endRows) r.solidStrips.forEach((w) => add(r.borderSp, w, r.solidPanels, "Solid end-row panel"));
   } else if (!r.bordered) add(r.species || "Wood", g1W, r.panels, "Panel – any widths adding up to this");
   r.cut = cut; r.bf = bf;
   return r;
@@ -3635,15 +3669,15 @@ function bbSheetBody(r, inp) {
     ["Finished border", `${f16(r.finA)} and ${f16(r.finB)} (tooth ${f16(r.seam.tooth)})`]);
   const species = Object.keys(r.bf);
   const steps = r.bordered && r.pieces ? [
-    `Mill all strips ${f16(r.g1Len)} long × ${f16(r.layer)} thick (cut list below).`,
+    `Cut all strips ${f16(r.g1Len)} long × ${f16(r.layer)} thick. <b>Rip each one ${f16(r.ripOver)} over</b> (Rip at column), then plane to the final width before glue-up.`,
     `Glue up <b>${r.patPanels} pattern panel${r.patPanels === 1 ? "" : "s"}</b>: ${r.strips.map((x) => f16(x.w)).join(" | ")}, border A (${f16(r.bA)}) on one edge, border B (${f16(r.bB)}) on the other.`,
-    r.endRows ? `Glue up <b>${r.solidPanels} solid ${esc(r.borderSp)} panel${r.solidPanels === 1 ? "" : "s"}</b> (${r.solidCount} strips at ${f16(r.solidStrip)}, or any widths that add up to ${f16(r.g1W)}) for the end rows.` : null,
+    r.endRows ? `Glue up <b>${r.solidPanels} solid ${esc(r.borderSp)} panel${r.solidPanels === 1 ? "" : "s"}</b> (${r.solidStrips.map((w) => f16(w)).join(" | ")}, or any widths that add up to ${f16(r.g1W)}) for the end rows.` : null,
     `Crosscut every panel into <b>${r.perPanel} slices at ${f16(r.slice)}</b>. Roll each slice 90°, end grain up.`,
     `Lay out each board: ${r.endRows ? "solid end row, " : ""}A, B, A, B… ${r.endRows ? ", solid end row" : ""} (${r.n} rows). <b>B = the same slice flipped end for end</b>, so the wide border alternates sides and the seams break.`,
     `Glue up <b>glue-up #2: ${f16(r.g1W)} × ${f16(r.g2L)} × ${f16(r.g2H)}</b>.`,
     `Flatten to ${f16(r.T)}, trim to <b>${f16(r.long)} × ${f16(r.short)}</b>. Borders finish at ${f16(r.finA)} and ${f16(r.finB)}.`,
   ].filter(Boolean) : [
-    `Mill strips ${f16(r.g1Len)} long × ${f16(r.layer)} thick, any widths adding up to <b>${f16(r.g1W)}</b>.`,
+    `Cut strips ${f16(r.g1Len)} long × ${f16(r.layer)} thick, any widths adding up to <b>${f16(r.g1W)}</b> (standard rips: ${bbRipSizes({ rip_sizes: r.ripSizesTxt }).map((p) => f16(p)).join(", ")}). Rip ${f16(r.ripOver)} over, then plane to width.`,
     `Glue up <b>${r.panels} panel${r.panels === 1 ? "" : "s"}</b> (glue-up #1: ${f16(r.g1Len)} × ${f16(r.g1W)}).`,
     `Crosscut into <b>${r.perPanel} slices at ${f16(r.slice)}</b> per panel. Roll each slice 90°, end grain up.`,
     `Glue ${r.n} slices side by side per board: <b>glue-up #2 ${f16(r.g1W)} × ${f16(r.g2L)} × ${f16(r.g2H)}</b>.`,
@@ -3652,7 +3686,7 @@ function bbSheetBody(r, inp) {
   const drawings = [bbRender(r)];
   if (!r.bordered || r.pieces) {
     drawings.push(bbPanelSvg(r, r.bordered ? r.strips : [{ w: r.g1W, sp: r.species || "Wood" }], `1 · Glue-up #1${r.bordered ? " pattern panel" : ""} – ${r.perPanel} slices @ ${f16(r.slice)}`));
-    if (r.bordered && r.endRows) drawings.push(bbPanelSvg(r, Array.from({ length: r.solidCount }, () => ({ w: r.solidStrip, sp: r.borderSp })), `1b · Solid ${esc(r.borderSp)} panel for the end rows`));
+    if (r.bordered && r.endRows) drawings.push(bbPanelSvg(r, r.solidStrips.map((w) => ({ w, sp: r.borderSp })), `1b · Solid ${esc(r.borderSp)} panel for the end rows`));
     drawings.push(bbSliceSvg(r), bbG2Svg(r));
   }
   return `${header ? `<div class="bb-head">${header}</div>` : ""}
@@ -3661,7 +3695,7 @@ function bbSheetBody(r, inp) {
     ${r.bordered && r.seam ? `<p>${bbBreakBadge(r)} <span class="bb-note">A seams ${r.seam.a.map((x) => f16(x)).join(", ")} · B seams ${r.seam.b.map((x) => f16(x)).join(", ")} · target ${f16(r.minBreak ?? 1.5)}</span></p>` : ""}
     <table class="bb-table">${rows.map(([k, v]) => `<tr><th>${k}</th><td>${v}</td></tr>`).join("")}</table>
     <ol class="bb-steps">${steps.map((x) => `<li>${x}</li>`).join("")}</ol>
-    ${r.cut.length ? `<table class="bb-table bb-cut"><tr><th>Species</th><th>Width</th><th>Qty</th><th>Use</th></tr>${r.cut.map((c) => `<tr><td>${esc(c.sp)}</td><td><b>${f16(c.w)}</b></td><td><b>${c.qty}</b></td><td>${esc(c.use)}</td></tr>`).join("")}</table>
+    ${r.cut.length ? `<table class="bb-table bb-cut"><tr><th>Species</th><th>Rip at</th><th>Plane to</th><th>Qty</th><th>Use</th></tr>${r.cut.map((c) => `<tr><td>${esc(c.sp)}</td><td>${f16(c.rip)}</td><td><b>${f16(c.w)}</b></td><td><b>${c.qty}</b></td><td>${esc(c.use)}</td></tr>`).join("")}</table>
     <p class="bb-note">Every strip ${f16(r.g1Len)} long × ${f16(r.layer)} thick. Lumber: ${species.map((sp) => `<b>${esc(sp)} ${fmtN(r.bf[sp], 1)} BF net → ${fmtN(r.bf[sp] * (1 + r.waste / 100), 0)} BF to pull</b>`).join(" · ")} (8/4, ${r.waste}% waste).</p>` : ""}
     ${inp.notes ? `<div class="bb-notes"><b>Notes / engraving / holds:</b> ${esc(inp.notes)}</div>` : ""}
     ${drawings.map((d) => `<div class="bb-draw">${d}</div>`).join("")}`;
@@ -3726,7 +3760,7 @@ async function bbOpen(saved, preset = {}) {
       const r = bbCalc(inp, s); r.minBreak = s.min_break;
       cur = { r, inp, raw: { ...f, bordered, pick } };
       if (bordered) {
-        $("#bbopts").innerHTML = r.options.length ? r.options.map((o, i) => `<button type="button" class="bb-opt ${!bbParsePieces(f.pieces) && i === pick ? "on" : ""}" data-o="${i}">${bbOptionSvg(r, o.pieces)}<div>${o.pieces.map((p) => f16(p, "")).join(" | ")}</div><div><b style="color:${o.pass ? "#075" : o.min < 1 ? "#c00" : "#a60"}">break ${f16(o.min)}</b></div></button>`).join("") : '<span class="small muted">No layout fits these borders.</span>';
+        $("#bbopts").innerHTML = r.options.length ? r.options.map((o, i) => `<button type="button" class="bb-opt ${!bbParsePieces(f.pieces) && i === pick ? "on" : ""}" data-o="${i}">${bbOptionSvg(r, o.pieces)}<div>${o.pieces.map((p) => f16(p, "")).join(" | ")}</div><div><b style="color:${o.pass ? "#075" : o.min < 1 ? "#c00" : "#a60"}">break ${f16(o.min)}</b>${o.std ? " · std rips" : ""}</div></button>`).join("") : '<span class="small muted">No layout fits these borders.</span>';
         $("#bbopts").querySelectorAll("[data-o]").forEach((b) => (b.onclick = () => { pick = +b.dataset.o; $("#bbf").pieces.value = ""; run(); }));
       }
       $("#bbout").innerHTML = `<div class="${big ? "bb-big" : ""}">${bbSheetBody(r, inp)}</div>`;
@@ -3765,9 +3799,10 @@ async function bbSave(cur, s) {
 }
 function bbEditSettings(s, after) {
   const F = [["layer", "Layer size"], ["g1_len", "Glue-up #1 panel length"], ["oversize", "Glue-up oversize"], ["std_thickness", "Standard thickness"], ["std_slice", "Standard slice (standard thickness)"],
-    ["flatten", "Flattening allowance"], ["kerf", "Saw kerf"], ["step", "Strip increment"], ["min_break", "Minimum seam break"], ["min_piece", "Narrowest interior piece"], ["max_piece", "Widest interior piece"], ["solid_max", "Widest strip in solid end-row panels"]];
+    ["flatten", "Flattening allowance"], ["kerf", "Saw kerf"], ["rip_over", "Rip oversize (planed off before glue-up)"], ["step", "Strip increment"], ["min_break", "Minimum seam break"], ["min_piece", "Narrowest interior piece"], ["max_piece", "Widest interior piece"], ["solid_max", "Widest strip in solid end-row panels"]];
   sheet(`<h2 style="margin:0 0 8px">⚙ Butcher block shop settings</h2><form id="bbset" class="stack">
     ${F.map(([k, l]) => `<div><label>${l} (in)</label><input name="${k}" inputmode="decimal" value="${f16(s[k], "")}"></div>`).join("")}
+    <div><label>Standard rip sizes (in, comma separated)</label><input name="rip_sizes" value="${esc(s.rip_sizes)}"></div>
     <div><label>Lumber waste %</label><input name="waste_pct" inputmode="numeric" value="${s.waste_pct}"></div>
     <div class="row" style="gap:8px"><button class="btn primary">Save settings</button><button type="button" class="btn" data-close>Cancel</button></div></form>`, (el, close) => {
     el.querySelector("#bbset").onsubmit = async (e) => {
@@ -3775,6 +3810,8 @@ function bbEditSettings(s, after) {
       const f = formData(e.target), val = {};
       for (const [k] of F) { const n = parseLen(f[k]); if (!(n > 0)) return toast("Check the numbers"); val[k] = n; }
       val.waste_pct = parseFloat(f.waste_pct) || 0;
+      if (!bbParsePieces(f.rip_sizes)) return toast("Enter the standard rip sizes, e.g. 4, 3, 2, 1-1/2");
+      val.rip_sizes = f.rip_sizes;
       const { error } = await sb.from("calc_settings").upsert({ key: "butcher_block", value: val, updated_by: state.profile.id, updated_at: new Date().toISOString() });
       if (error) return toast(error.message);
       bbSettingsCache = null; log("calc_settings", "settings", null, val); toast("Settings saved"); close(); after?.();
