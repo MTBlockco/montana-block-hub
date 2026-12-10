@@ -1369,8 +1369,6 @@ function viewOrder(o, a, wholesale, done) {
     <div class="row between section" style="margin-bottom:4px"><h3 style="margin:0">📷 Photos</h3>
       <label class="btn sm" style="cursor:pointer">+ Add photo<input type="file" accept="image/*" multiple id="ophoto" hidden></label></div>
     <div id="ophotos"><p class="small muted" style="margin:0">Loading photos…</p></div>
-    <div class="row between section" style="margin-bottom:4px"><h3 style="margin:0">📐 Build sheets</h3>${RO() ? "" : '<button class="btn sm" id="obb">+ New</button>'}</div>
-    <div id="obbs"><p class="small muted" style="margin:0">Loading…</p></div>
     <div class="row wrap section">
       ${can("lead") || OFFICE ? '<button class="btn primary" id="ofulfill">✅ Mark complete (fulfill in Shopify)</button>' : ""}
       ${can("lead") && !OFFICE ? '<button class="btn" id="ojob">+ Job from this order</button>' : ""}
@@ -1378,8 +1376,6 @@ function viewOrder(o, a, wholesale, done) {
     </div>
     ${a?.updated_by ? `<p class="small muted">Last updated by ${esc(nameOf(a.updated_by))} · ${new Date(a.updated_at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</p>` : ""}`,
   (root, close) => {
-    fillBuildSheets(root.querySelector("#obbs"), { orderRef: o.name });
-    root.querySelector("#obb")?.addEventListener("click", () => bbOpen(null, { ref: [o.name, o.customer].filter(Boolean).join(" – ") }));
     const showPhotos = async () => {
       const list = await orderPhotoList(o);
       const el = root.querySelector("#ophotos"); if (!el) return;
@@ -2033,8 +2029,6 @@ async function viewJob(j, done) {
     })()}
     ${isBoxJob(j) ? '<div id="jobboxes"></div>' : ""}
     ${j.shopify_order_id ? '<div id="jobphotos"></div>' : ""}
-    <div class="row between section" style="margin-bottom:4px"><h3 style="margin:0">📐 Build sheets</h3>${RO() ? "" : '<button class="btn sm" id="jobbb">+ New</button>'}</div>
-    <div id="jobbbs"><p class="small muted" style="margin:0">Loading…</p></div>
     <h3 class="section" style="margin-bottom:4px">Job notes</h3>
     <div class="notes">${noteList(notesFor(null)) || '<p class="small muted" style="margin:0">No notes yet. Anything the next guy should know goes here.</p>'}${noteForm(null)}</div>
     ${(timers ?? []).length ? `<details class="section"><summary class="small">Time log (${timers.length})</summary>
@@ -2050,8 +2044,6 @@ async function viewJob(j, done) {
     </div>`, (root, close) => {
     if (canMaterials()) fillJobMaterials(root.querySelector("#jobmat"), j);
     if (j.shopify_order_id) fillJobPhotos(root.querySelector("#jobphotos"), j);
-    fillBuildSheets(root.querySelector("#jobbbs"), { jobId: j.id });
-    root.querySelector("#jobbb")?.addEventListener("click", () => bbOpen(null, { ref: [j.title, j.customer].filter(Boolean).join(" – ") }));
     if (isBoxJob(j)) fillJobBoxes(root.querySelector("#jobboxes"), j, () => { close(); reopenJob(j.id, done); });
     root.querySelectorAll("[data-start]").forEach((b) => (b.onclick = async () => {
       const { error } = await sb.rpc("job_timer_start", { p_step: b.dataset.start });
@@ -3805,22 +3797,19 @@ async function bbOpen(saved, preset = {}) {
   });
 }
 async function bbSave(cur, s) {
-  const { data: jobs } = await sb.from("jobs").select("id, title, customer").neq("status", "Complete").is("archived_at", null).order("created_at", { ascending: false }).limit(150);
   const ref = (cur.raw.ref.match(/#\s?\d{3,6}/)?.[0] ?? "").replace(/\s/g, "");
   sheet(`<h2 style="margin:0 0 8px">Save job sheet</h2>
     <form id="bbsf" class="stack">
-      <div><label>Attach to a job</label><select name="job"><option value="">— none —</option>${(jobs ?? []).map((j) => `<option value="${j.id}">${esc(j.title)}${j.customer ? " · " + esc(j.customer) : ""}</option>`).join("")}</select></div>
-      <div><label>…and/or an order #</label><input name="order" value="${esc(ref)}" placeholder="#3812"></div>
-      <p class="small muted" style="margin:0">It shows up on that job and on that Shopify order.</p>
+      <div><label>Order # (optional)</label><input name="order" value="${esc(ref)}" placeholder="#3812"></div>
+      <p class="small muted" style="margin:0">Saved sheets are listed in Calculators → End Grain Butcher Block.</p>
       <div class="row" style="gap:8px"><button class="btn primary">Save</button><button type="button" class="btn" data-close>Cancel</button></div></form>`, (el, close) => {
     el.querySelector("#bbsf").onsubmit = async (e) => {
       e.preventDefault();
       const f = formData(e.target), order = f.order ? "#" + f.order.replace(/[^\d]/g, "") : null;
-      if (!f.job && !order) return toast("Pick a job or enter an order #");
       const r = cur.r, title = `${r.N > 1 ? r.N + " × " : ""}${f16(r.long)} × ${f16(r.short)} × ${f16(r.T)}${r.bordered ? ` · ${r.borderSp}/${r.innerSp}` : r.species ? " · " + r.species : ""}`;
-      const { error } = await sb.from("build_sheets").insert({ job_id: f.job || null, order_ref: order, title, inputs: { ...cur.raw, pieces: cur.raw.pieces || (r.pieces ?? []).map((p) => f16(p, "")).join(", ") }, settings: s, created_by: state.profile.id });
+      const { error } = await sb.from("build_sheets").insert({ job_id: null, order_ref: order, title: [cur.raw.ref, title].filter(Boolean).join(" · "), inputs: { ...cur.raw, pieces: cur.raw.pieces || (r.pieces ?? []).map((p) => f16(p, "")).join(", ") }, settings: s, created_by: state.profile.id });
       if (error) return toast(error.message);
-      log("build_sheet_saved", "job", f.job || null, { order, title }); toast("Job sheet saved"); close();
+      log("build_sheet_saved", "job", null, { order, title }); toast("Job sheet saved"); close();
     };
   });
 }
@@ -3845,12 +3834,11 @@ function bbEditSettings(s, after) {
     };
   });
 }
-// Job sheets saved to a job (job id) and/or an order (#1234): list them inside the job or order view.
-async function fillBuildSheets(el, { jobId, orderRef }) {
+// Saved butcher block job sheets: listed only in the calculator card (not on jobs or orders).
+async function fillBuildSheets(el) {
   if (!el) return;
-  const ors = [jobId ? `job_id.eq.${jobId}` : null, orderRef ? `order_ref.eq."${orderRef}"` : null].filter(Boolean).join(",");
-  const { data } = await sb.from("build_sheets").select("*").or(ors).order("created_at", { ascending: false });
-  if (!(data ?? []).length) { el.innerHTML = '<p class="small muted" style="margin:0">None yet. Tap + New, or use Ask → Calculators.</p>'; return; }
+  const { data } = await sb.from("build_sheets").select("*").order("created_at", { ascending: false }).limit(25);
+  if (!(data ?? []).length) { el.innerHTML = '<p class="small muted" style="margin:0">No saved sheets yet.</p>'; return; }
   el.innerHTML = `<div class="list">${data.map((b) => `<div class="item row between" data-bb="${b.id}"><span>📐 ${esc(b.title)}</span><span class="small muted">${fmtDate(b.created_at.slice(0, 10))}</span></div>`).join("")}</div>`;
   el.querySelectorAll("[data-bb]").forEach((d) => (d.onclick = () => bbOpen(data.find((b) => b.id === d.dataset.bb))));
 }
@@ -3859,8 +3847,9 @@ function renderCalcs(el) {
   el.innerHTML = `
     <div class="card calc-card">
       <h3 class="calc-title">🪵 End Grain Butcher Block</h3>
-      <p class="small" style="margin:0 0 10px;text-align:center">Finished size → a full job sheet: layers, panels, border/interior layout with seam check, strip cut list, lumber, and a rendering of the finished board. Print it or save it to a job or order.</p>
+      <p class="small" style="margin:0 0 10px;text-align:center">Finished size → a full job sheet: layers, panels, border/interior layout with seam check, strip cut list, lumber, and a rendering of the finished board. Print it or save it.</p>
       <div class="row" style="justify-content:center"><button class="btn primary" id="bbopen">Open build sheet calculator</button></div>
+      <details style="margin-top:10px"><summary class="small">📐 Saved sheets</summary><div id="bbsaved" style="margin-top:6px"><p class="small muted" style="margin:0">Loading…</p></div></details>
     </div>
     <div class="card calc-card">
       <h3 class="calc-title">Board Foot Calculator</h3>
@@ -3926,6 +3915,7 @@ function renderCalcs(el) {
   el.querySelectorAll("[data-ep]").forEach((i) => (i.oninput = ep));
   bf(); ep();
   $("#bbopen").onclick = () => bbOpen();
+  fillBuildSheets(el.querySelector("#bbsaved"));
 }
 
 async function renderAsk(root) {
