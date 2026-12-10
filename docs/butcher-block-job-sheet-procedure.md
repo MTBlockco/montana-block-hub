@@ -15,7 +15,7 @@ This is how Montana Block works out an end-grain butcher block job sheet. The Hu
 | Saw kerf | 1/8" | Added to the finished thickness (custom thicknesses). |
 | Standard thickness | 2" | Anything else is custom. |
 | Standard slice (2" boards) | 2-3/16" | Mitchell, Dec 9, 2026. |
-| Standard rip sizes | 4", 3", 2", 1-1/2", 1", 1/2" | Use these whenever possible (Mitchell, Dec 9). |
+| Standard rip sizes | 4", 3", 2", 1-1/2", 1", 1/2" | **Always use these for glue-up #1 when a standard layout works** (Mitchell, Dec 9–10). |
 | Rip oversize | +1/8" | Strips are ripped 1/8" wide, then planed to final width before glue-up. |
 | Strip increment | 1/2" (1/8" allowed) | Fallback when no standard-rip layout works. |
 | Minimum seam break | 1-1/2" | A target. See step 5. |
@@ -35,7 +35,7 @@ This is how Montana Block works out an end-grain butcher block job sheet. The Hu
 2. **Layers per board:** `layers = ceil((L + 1/4) / 1.6875)`. Going over is fine because it's wiggle room. Glue-up #2 length = `layers × 1.6875`.
 3. **Slice width (end-grain height):** 2-3/16 for 2" boards (shop standard). Custom thickness: `slice = T + 1/4 + 1/8` (for example, 1-1/4" finish gives 1-5/8").
 4. **Slices per glue-up #1:** `floor(51 / slice)`. A 2-3/16 slice gives 23 per panel.
-5. **Glue-up #1 width (strip stack):** `W + 1/4`. The strips across the panel must add up to exactly this.
+5. **Glue-up #1 width (strip stack):** `W + 1/4`. Bordered boards: the strips add up to exactly this. Plain (one wood) boards: round up to the next 1/2" so the panel can be all standard rips (for example 18-1/4 → 18-1/2); if no standard layout breaks the seams at that width, go up another 1/2" (max +1") before using odd sizes. The extra trims off.
 6. **Glue-up #2 size:** `(W + 1/4) × (layers × 1.6875) × slice`. Trim to W × L and flatten to T.
 
 ## 4. Pattern panel layout (border plus interior)
@@ -61,7 +61,7 @@ Mitchell always breaks the seams so pieces in neighboring rows don't line up.
 4. **Min break** = the smallest of those distances. Pass if it's 1-1/2" or more. Under 1" is a fail. Show it on the sheet.
 5. The border-to-border offset (border A − border B) is the tooth depth.
 
-**Calculator feature:** search interior splits from the standard rip sizes first (as many pieces as the width needs), then 1/2" steps with 2 to 4 pieces as a fallback. Keep the ones that pass, rank standard-rip layouts first, then roundest numbers and pieces closest in size, then the larger min break. Show the top 3 with a to-scale preview, because Mitchell likes to see it before he picks; the guys can also type their own pieces.
+**Calculator feature (both plain and bordered):** search splits from the standard rip sizes first (as many pieces as the width needs). **If any standard-rip layout passes the seam check, only standard-rip layouts are shown.** Only when none passes does it fall back to 1/2" steps with 2 to 4 pieces. Plain boards check every seam (no border teeth) and lay out A, B, A, B with B flipped. Rank passing layouts by fewest pieces (plain), then roundest numbers and pieces closest in size, then the larger min break. Show the top 3 with a to-scale preview, because Mitchell likes to see it before he picks; the guys can also type their own pieces.
 
 ## 6. Counts
 
