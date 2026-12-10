@@ -3471,8 +3471,9 @@ function bbLayouts(bA, bB, interior, s, keep = 3, plain = false) {
     if (budget <= 0) break;
   }
   const rank = (x, y) => (y.pass - x.pass) || (y.std - x.std) || (plain ? x.pieces.length - y.pieces.length : 0) || (x.pass ? (y.round - y.spread) - (x.round - x.spread) || (y.min - x.min) : (y.min - x.min) || (y.round - x.round));
-  if (out.filter((o) => o.pass).length >= keep) { const seen = new Set(); return out.sort(rank).filter((o) => { const k = o.pieces.join("|"), m = [...o.pieces].reverse().join("|"); if (seen.has(k) || (plain && seen.has(m))) return false; seen.add(k); return true; }).slice(0, keep); }
-  // 2) Not enough standard layouts pass: also try any sizes on the strip-increment grid (standard ones still rank first).
+  // Shop rule: always use standard rips when we can. Any standard layout that clears the seam target → show standard layouts only.
+  if (out.some((o) => o.pass)) { const seen = new Set(); return out.filter((o) => o.pass).sort(rank).filter((o) => { const k = o.pieces.join("|"), m = [...o.pieces].reverse().join("|"); if (seen.has(k) || (plain && seen.has(m))) return false; seen.add(k); return true; }).slice(0, keep); }
+  // 2) No standard layout clears the seam target: also try any sizes on the strip-increment grid (standard ones still rank first).
   const rec = (pieces, left, k) => {
     if (pieces.length === k - 1) {
       const last = Math.round(left * 8) / 8;
@@ -3536,7 +3537,12 @@ function bbCalc(inp, s) {
     // Plain: the strips across glue-up #1 are the shop's standard rips, totaling the next 1/2" at or over W + 1/4.
     r.g1Min = g1W;
     const total = Math.ceil((g1W - E) * 2) / 2;
+    // Standard rips if we can: if nothing standard works at this width, go up 1/2" at a time (max +1") before using odd sizes.
     r.options = bbLayouts(0, 0, total, s, 3, true);
+    for (let up = 0.5; up <= 1 && !r.options.some((o) => o.std && o.pass); up += 0.5) {
+      const more = bbLayouts(0, 0, total + up, s, 3, true);
+      if (more.some((o) => o.std && o.pass)) r.options = more;
+    }
     const custom = bbParsePieces(inp.pieces), csum = custom ? custom.reduce((a, b) => a + b, 0) : 0;
     r.customBad = custom && csum < g1W - 0.01;
     r.pieces = custom && !r.customBad ? custom : (r.options[Math.min(inp.pick || 0, r.options.length - 1)]?.pieces ?? null);
