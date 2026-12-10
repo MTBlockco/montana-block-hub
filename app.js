@@ -3430,21 +3430,21 @@ function f16(x, unit = '"') {
 const BB_COLORS = [[/walnut/i, "#4a2e20", "#fff"], [/cherry/i, "#a8532f", "#fff"], [/maple/i, "#efe0c2", "#222"], [/oak/i, "#c9a26b", "#222"], [/hickory|ash/i, "#d8bf94", "#222"], [/purple/i, "#6b2d4e", "#fff"], [/padauk/i, "#c1442b", "#fff"]];
 const bbColor = (sp) => (BB_COLORS.find(([re]) => re.test(sp || "")) ?? [0, "#c8a878", "#222"]).slice(1);
 // Seams of a strip stack. Row B = row A flipped end for end. Border-to-border seam pairs are the intended "teeth": skipped.
-function bbSeams(widths) {
+function bbSeams(widths, plain = false) {
   const tot = widths.reduce((a, b) => a + b, 0), a = []; let x = 0;
-  widths.slice(0, -1).forEach((w, i) => { x += w; a.push({ x, border: i === 0 || i === widths.length - 2 }); });
+  widths.slice(0, -1).forEach((w, i) => { x += w; a.push({ x, border: !plain && (i === 0 || i === widths.length - 2) }); });
   const b = a.map((p) => ({ x: tot - p.x, border: p.border }));
   let min = Infinity;
   for (const p of a) for (const q of b) if (!(p.border && q.border)) min = Math.min(min, Math.abs(p.x - q.x));
-  return { a: a.map((p) => p.x), b: b.map((p) => p.x).sort((m, n) => m - n), min, tooth: Math.abs(widths[0] - widths[widths.length - 1]) };
+  return { a: a.map((p) => p.x), b: b.map((p) => p.x).sort((m, n) => m - n), min, tooth: plain ? 0 : Math.abs(widths[0] - widths[widths.length - 1]) };
 }
 // Interior splits: 2-4 pieces on the step grid (last piece takes the remainder on a 1/8" grid), ranked: passing first,
 // then largest min break, then roundest numbers, then pieces closest in size.
 const bbRipSizes = (s) => (bbParsePieces(s.rip_sizes) ?? [4, 3, 2, 1.5, 1, 0.5]).sort((a, b) => b - a);
-function bbLayouts(bA, bB, interior, s, keep = 3) {
+function bbLayouts(bA, bB, interior, s, keep = 3, plain = false) {
   const E = 1e-6, out = [], st = s.step, lo = s.min_piece ?? 1.5, hi = s.max_piece;
   const score = (all) => {
-    const sm = bbSeams([bA, ...all, bB]), avg = interior / all.length;
+    const sm = plain ? bbSeams(all, true) : bbSeams([bA, ...all, bB]), avg = interior / all.length;
     return { pieces: all, min: sm.min, pass: sm.min >= s.min_break - E,
       round: all.filter((p) => Math.abs(p - Math.round(p)) < E).length - all.length * 0.5,
       spread: all.reduce((a, p) => a + (p - avg) ** 2, 0) / all.length + Math.abs(all.length - 3) * 0.5 };
@@ -3470,14 +3470,14 @@ function bbLayouts(bA, bB, interior, s, keep = 3) {
     do { out.push({ ...score([...a]), std: true }); } while (++per < 3000 && --budget > 0 && nextPerm(a));
     if (budget <= 0) break;
   }
-  const rank = (x, y) => (y.pass - x.pass) || (y.std - x.std) || (x.pass ? (y.round - y.spread) - (x.round - x.spread) || (y.min - x.min) : (y.min - x.min) || (y.round - x.round));
-  if (out.filter((o) => o.pass).length >= keep) { const seen = new Set(); return out.sort(rank).filter((o) => { const k = o.pieces.join("|"); return seen.has(k) ? false : seen.add(k); }).slice(0, keep); }
+  const rank = (x, y) => (y.pass - x.pass) || (y.std - x.std) || (plain ? x.pieces.length - y.pieces.length : 0) || (x.pass ? (y.round - y.spread) - (x.round - x.spread) || (y.min - x.min) : (y.min - x.min) || (y.round - x.round));
+  if (out.filter((o) => o.pass).length >= keep) { const seen = new Set(); return out.sort(rank).filter((o) => { const k = o.pieces.join("|"), m = [...o.pieces].reverse().join("|"); if (seen.has(k) || (plain && seen.has(m))) return false; seen.add(k); return true; }).slice(0, keep); }
   // 2) Not enough standard layouts pass: also try any sizes on the strip-increment grid (standard ones still rank first).
   const rec = (pieces, left, k) => {
     if (pieces.length === k - 1) {
       const last = Math.round(left * 8) / 8;
       if (last < lo - E || last > hi + E || Math.abs(last - left) > E) return;
-      const all = [...pieces, last], sm = bbSeams([bA, ...all, bB]);
+      const all = [...pieces, last], sm = plain ? bbSeams(all, true) : bbSeams([bA, ...all, bB]);
       // Roundness: half-inch pieces are "round", whole inches a bit rounder. Spread: how far pieces are from 3" stock widths, plus unevenness.
       const round = all.filter((p) => Math.abs(p * 2 - Math.round(p * 2)) < E).length * 2 + all.filter((p) => Math.abs(p - Math.round(p)) < E).length - all.length * 0.5;
       const avg = interior / all.length, spread = all.reduce((a, p) => a + (p - avg) ** 2 + (p < 2 ? 4 : 0), 0) / all.length + Math.abs(all.length - 3) * 0.5;
@@ -3490,7 +3490,7 @@ function bbLayouts(bA, bB, interior, s, keep = 3) {
   // Anything that clears the target passes; standard rips first; then roundest/most even; then the bigger break.
   const seen = new Set();
   return out.map((o) => ({ ...o, std: o.std || o.pieces.every((p) => std.some((q) => Math.abs(q - p) < E)) })).sort(rank)
-    .filter((o) => { const k = o.pieces.join("|"); return seen.has(k) ? false : seen.add(k); }).slice(0, keep);
+    .filter((o) => { const k = o.pieces.join("|"), m = [...o.pieces].reverse().join("|"); if (seen.has(k) || (plain && seen.has(m))) return false; seen.add(k); return true; }).slice(0, keep);
 }
 function bbParsePieces(txt) {
   const v = String(txt || "").split(/[,|;]+/).map((t) => parseLen(t.trim())).filter((n) => n > 0);
@@ -3533,6 +3533,19 @@ function bbCalc(inp, s) {
     r.covered = Math.min(Math.floor((r.patPanels * perPanel) / r.patRows), r.endRows ? Math.floor((r.solidPanels * perPanel) / 2) : Infinity);
   } else {
     r.species = inp.wood || "";
+    // Plain: the strips across glue-up #1 are the shop's standard rips, totaling the next 1/2" at or over W + 1/4.
+    r.g1Min = g1W;
+    const total = Math.ceil((g1W - E) * 2) / 2;
+    r.options = bbLayouts(0, 0, total, s, 3, true);
+    const custom = bbParsePieces(inp.pieces), csum = custom ? custom.reduce((a, b) => a + b, 0) : 0;
+    r.customBad = custom && csum < g1W - 0.01;
+    r.pieces = custom && !r.customBad ? custom : (r.options[Math.min(inp.pick || 0, r.options.length - 1)]?.pieces ?? null);
+    if (r.pieces) {
+      const w = r.pieces.reduce((a, b) => a + b, 0);
+      r.g1W = r.g2W = w; r.trimShort = w - short;
+      r.strips = r.pieces.map((p) => strip(p, r.species || "Wood", "panel"));
+      r.seam = bbSeams(r.pieces, true);
+    }
     r.panels = Math.ceil((N * n) / perPanel) + r.extra;
     r.covered = Math.floor((r.panels * perPanel) / n);
   }
@@ -3546,14 +3559,17 @@ function bbCalc(inp, s) {
     r.pieces.forEach((p) => add(r.innerSp, p, r.patPanels, "Pattern interior"));
     add(r.borderSp, r.bB, r.patPanels, `Pattern border B (finishes ${f16(r.finB)})`);
     if (r.endRows) r.solidStrips.forEach((w) => add(r.borderSp, w, r.solidPanels, "Solid end-row panel"));
-  } else if (!r.bordered) add(r.species || "Wood", g1W, r.panels, "Panel – any widths adding up to this");
+  } else if (!r.bordered) {
+    if (r.pieces) r.pieces.forEach((p) => add(r.species || "Wood", p, r.panels, "Panel strip"));
+    else add(r.species || "Wood", r.g1W, r.panels, "Panel – any widths adding up to this");
+  }
   r.cut = cut; r.bf = bf;
   return r;
 }
 // Rows of glue-up #2 in order along the long side: E = solid border end row, A = slice as cut, B = flipped.
 function bbRows(r) {
   return Array.from({ length: r.n }, (_, i) => {
-    if (!r.bordered) return { tag: "", strips: [{ w: r.g1W, sp: r.species }] };
+    if (!r.bordered) return r.strips ? (i % 2 === 0 ? { tag: "A", strips: r.strips } : { tag: "B", strips: [...r.strips].reverse() }) : { tag: "", strips: [{ w: r.g1W, sp: r.species }] };
     if (r.endRows && (i === 0 || i === r.n - 1)) return { tag: "E", strips: [{ w: r.g1W, sp: r.borderSp }] };
     const j = r.endRows ? i - 1 : i;
     return j % 2 === 0 ? { tag: "A", strips: r.strips } : { tag: "B", strips: [...r.strips].reverse() };
@@ -3631,8 +3647,8 @@ function bbSliceSvg(r) {
 function bbG2Svg(r) {
   const sc = Math.min(560 / r.g2L, 260 / r.g1W), x0 = 110, y0 = 52, w = r.g2L * sc, h = r.g1W * sc;
   const tx = x0 + (r.trimLong / 2) * sc, ty = y0 + (r.trimShort / 2) * sc, tw = r.long * sc, th = r.short * sc;
-  return bbSvg(720, y0 + h + 56, `<text x="360" y="22" font-size="16" font-weight="700" text-anchor="middle">3 · Glue-up #2 (top view) – ${r.n} rows along the long side${r.bordered ? " (E = solid border, A = as cut, B = flipped)" : ""}</text>
-    ${bbRowsSvg(r, x0, y0, sc, { trimmed: false, labels: r.bordered })}<rect x="${x0}" y="${y0}" width="${w}" height="${h}" fill="none" stroke="#222" stroke-width="2"/>
+  return bbSvg(720, y0 + h + 56, `<text x="360" y="22" font-size="16" font-weight="700" text-anchor="middle">3 · Glue-up #2 (top view) – ${r.n} rows along the long side${r.bordered ? " (E = solid border, A = as cut, B = flipped)" : r.strips ? " (A = as cut, B = flipped)" : ""}</text>
+    ${bbRowsSvg(r, x0, y0, sc, { trimmed: false, labels: r.bordered || !!r.strips })}<rect x="${x0}" y="${y0}" width="${w}" height="${h}" fill="none" stroke="#222" stroke-width="2"/>
     <rect x="${tx}" y="${ty}" width="${tw}" height="${th}" fill="none" stroke="#e00" stroke-width="3"/>
     <rect x="${tx + tw / 2 - 95}" y="${ty + th / 2 - 14}" width="190" height="26" rx="4" fill="#fff" stroke="#e00"/>
     <text x="${tx + tw / 2}" y="${ty + th / 2 + 5}" font-size="16" font-weight="700" fill="#e00" text-anchor="middle">trim ${f16(r.long)} × ${f16(r.short)}</text>
@@ -3640,8 +3656,10 @@ function bbG2Svg(r) {
 }
 // Small to-scale preview of a layout option: rows A B A B with the seams.
 function bbOptionSvg(r, pieces) {
-  const strips = [{ w: r.bA, sp: r.borderSp }, ...pieces.map((p) => ({ w: p, sp: r.innerSp })), { w: r.bB, sp: r.borderSp }];
-  const sc = 150 / r.g1W, rw = 26; let s = "";
+  const strips = r.bordered ? [{ w: r.bA, sp: r.borderSp }, ...pieces.map((p) => ({ w: p, sp: r.innerSp })), { w: r.bB, sp: r.borderSp }]
+    : pieces.map((p) => ({ w: p, sp: r.species || "Wood" }));
+  const tot = strips.reduce((a, b) => a + b.w, 0);
+  const sc = 150 / tot, rw = 26; let s = "";
   for (let i = 0; i < 6; i++) {
     let y = 4; const list = i % 2 ? [...strips].reverse() : strips;
     for (const st of list) { const [c] = bbColor(st.sp); s += `<rect x="${4 + i * rw}" y="${y}" width="${rw}" height="${st.w * sc}" fill="${c}" stroke="#222" stroke-width=".8"/>`; y += st.w * sc; }
@@ -3661,10 +3679,11 @@ function bbSheetBody(r, inp) {
     ["Final size", `${f16(r.long)} × ${f16(r.short)} × ${f16(r.T)} ${r.std ? "(standard)" : "<b>(custom thickness)</b>"}`],
     ["Layers", `<b>${r.n}</b> × ${f16(r.layer)} = <b>${f16(r.g2L)}</b> along the ${f16(r.long)} side${r.bordered && r.endRows ? ` (2 solid end rows + ${r.n - 2} pattern rows)` : ""}`],
     ["Slice", `<b>${f16(r.slice)}</b>${r.std ? " (shop standard)" : ` (${f16(r.T)} + 1/4 flatten + 1/8 kerf)`} → <b>${r.perPanel} slices per ${f16(r.g1Len)} panel</b>`],
-    ["Glue-up #1", `<b>${f16(r.g1Len)} × ${f16(r.g1W)} × ${f16(r.layer)}</b> (${f16(r.short)} + 1/4)`],
+    ["Glue-up #1", `<b>${f16(r.g1Len)} × ${f16(r.g1W)} × ${f16(r.layer)}</b> ${!r.bordered && r.pieces && r.g1W > r.g1Min + 0.01 ? `(${f16(r.short)} + 1/4 = ${f16(r.g1Min)}, rounded up to standard rips)` : `(${f16(r.short)} + 1/4)`}`],
     ["Glue-up #2", `<b>${f16(r.g1W)} × ${f16(r.g2L)} × ${f16(r.g2H)}</b>`],
     ["Trim", `Trim ${f16(r.trimShort)} off the width (${f16(r.trimShort / 2)} each side) and ${f16(r.trimLong)} off the length (${f16(r.trimLong / 2)} each end) → <b>${f16(r.long)} × ${f16(r.short)}</b>, flatten to <b>${f16(r.T)}</b>`],
   ];
+  if (!r.bordered && r.pieces) rows.push(["Strips", r.pieces.map((p) => f16(p)).join(" | ") + ` = ${f16(r.g1W)}`]);
   if (r.bordered && r.pieces) rows.push(["Pattern panel", r.strips.map((x) => `${esc(x.sp)} ${f16(x.w)}`).join(" | ") + ` = ${f16(r.g1W)}`],
     ["Finished border", `${f16(r.finA)} and ${f16(r.finB)} (tooth ${f16(r.seam.tooth)})`]);
   const species = Object.keys(r.bf);
@@ -3677,22 +3696,24 @@ function bbSheetBody(r, inp) {
     `Glue up <b>glue-up #2: ${f16(r.g1W)} × ${f16(r.g2L)} × ${f16(r.g2H)}</b>.`,
     `Flatten to ${f16(r.T)}, trim to <b>${f16(r.long)} × ${f16(r.short)}</b>. Borders finish at ${f16(r.finA)} and ${f16(r.finB)}.`,
   ].filter(Boolean) : [
+    r.pieces ? `Cut strips ${f16(r.g1Len)} long × ${f16(r.layer)} thick: <b>${r.pieces.map((p) => f16(p)).join(" | ")}</b> per panel. <b>Rip each one ${f16(r.ripOver)} over</b> (Rip at column), then plane to width.` :
     `Cut strips ${f16(r.g1Len)} long × ${f16(r.layer)} thick, any widths adding up to <b>${f16(r.g1W)}</b> (standard rips: ${bbRipSizes({ rip_sizes: r.ripSizesTxt }).map((p) => f16(p)).join(", ")}). Rip ${f16(r.ripOver)} over, then plane to width.`,
     `Glue up <b>${r.panels} panel${r.panels === 1 ? "" : "s"}</b> (glue-up #1: ${f16(r.g1Len)} × ${f16(r.g1W)}).`,
     `Crosscut into <b>${r.perPanel} slices at ${f16(r.slice)}</b> per panel. Roll each slice 90°, end grain up.`,
+    r.pieces ? `Lay out ${r.n} slices per board A, B, A, B… <b>B = the same slice flipped end for end</b> so the seams don't line up row to row.` : null,
     `Glue ${r.n} slices side by side per board: <b>glue-up #2 ${f16(r.g1W)} × ${f16(r.g2L)} × ${f16(r.g2H)}</b>.`,
     `Flatten to ${f16(r.T)}, trim to <b>${f16(r.long)} × ${f16(r.short)}</b>.`,
-  ];
+  ].filter(Boolean);
   const drawings = [bbRender(r)];
   if (!r.bordered || r.pieces) {
-    drawings.push(bbPanelSvg(r, r.bordered ? r.strips : [{ w: r.g1W, sp: r.species || "Wood" }], `1 · Glue-up #1${r.bordered ? " pattern panel" : ""} – ${r.perPanel} slices @ ${f16(r.slice)}`));
+    drawings.push(bbPanelSvg(r, r.strips || [{ w: r.g1W, sp: r.species || "Wood" }], `1 · Glue-up #1${r.bordered ? " pattern panel" : ""} – ${r.perPanel} slices @ ${f16(r.slice)}`));
     if (r.bordered && r.endRows) drawings.push(bbPanelSvg(r, r.solidStrips.map((w) => ({ w, sp: r.borderSp })), `1b · Solid ${esc(r.borderSp)} panel for the end rows`));
     drawings.push(bbSliceSvg(r), bbG2Svg(r));
   }
   return `${header ? `<div class="bb-head">${header}</div>` : ""}
     <div class="bb-nums">${big(r.N, "boards ordered")}${big(panelsTxt, r.bordered && r.endRows ? "panels (pattern + solid)" : "panels")}${big(r.n, "layers per board")}${big(`${r.covered}`, `boards covered · ${r.spares >= 0 ? r.spares + " spare" + (r.spares === 1 ? "" : "s") : "short!"}`)}</div>
     ${r.bordered && !r.pieces ? `<p class="bb-warn">${r.customBad ? `Interior pieces must add up to ${f16(r.interior)}.` : "No interior layout fits. Check the border sizes."}</p>` : ""}
-    ${r.bordered && r.seam ? `<p>${bbBreakBadge(r)} <span class="bb-note">A seams ${r.seam.a.map((x) => f16(x)).join(", ")} · B seams ${r.seam.b.map((x) => f16(x)).join(", ")} · target ${f16(r.minBreak ?? 1.5)}</span></p>` : ""}
+    ${r.seam ? `<p>${bbBreakBadge(r)} <span class="bb-note">A seams ${r.seam.a.map((x) => f16(x)).join(", ")} · B seams ${r.seam.b.map((x) => f16(x)).join(", ")} · target ${f16(r.minBreak ?? 1.5)}</span></p>` : ""}
     <table class="bb-table">${rows.map(([k, v]) => `<tr><th>${k}</th><td>${v}</td></tr>`).join("")}</table>
     <ol class="bb-steps">${steps.map((x) => `<li>${x}</li>`).join("")}</ol>
     ${r.cut.length ? `<table class="bb-table bb-cut"><tr><th>Species</th><th>Rip at</th><th>Plane to</th><th>Qty</th><th>Use</th></tr>${r.cut.map((c) => `<tr><td>${esc(c.sp)}</td><td>${f16(c.rip)}</td><td><b>${f16(c.w)}</b></td><td><b>${c.qty}</b></td><td>${esc(c.use)}</td></tr>`).join("")}</table>
@@ -3740,9 +3761,9 @@ async function bbOpen(saved, preset = {}) {
         ${inpt("borderSp", "Border wood", v.borderSp)}${inpt("innerSp", "Interior wood", v.innerSp)}
         ${inpt("borderA", "Wide border, finished (in)", v.borderA)}${inpt("borderB", "Narrow border, finished (in)", v.borderB)}
         <div style="grid-column:1/-1"><label class="row" style="gap:6px;align-items:center"><input type="checkbox" name="endRows" ${v.endRows !== false ? "checked" : ""} style="width:auto"> Solid border end rows</label></div>
-        <div style="grid-column:1/-1"><label>Interior layout (tap one)</label><div id="bbopts" class="bb-opts"></div>
-          <input name="pieces" value="${esc(v.pieces ?? "")}" placeholder="…or type your own pieces, e.g. 3-1/2, 4, 2" style="margin-top:6px"></div>
       </div>
+      <div style="grid-column:1/-1"><label>Glue-up #1 strip layout (tap one)</label><div id="bbopts" class="bb-opts"></div>
+        <input name="pieces" value="${esc(v.pieces ?? "")}" placeholder="…or type your own pieces, e.g. 3-1/2, 4, 2" style="margin-top:6px"></div>
       ${inpt("extra", "Extra panels (optional)", v.extra)}${inpt("due", "Due date (optional)", v.due)}
       ${inpt("notes", "Notes: engraving, holds (optional)", v.notes, 'style="grid-column:1/-1"')}
     </form>
@@ -3759,8 +3780,8 @@ async function bbOpen(saved, preset = {}) {
       if (!(inp.length > 0 && inp.width > 0 && inp.thickness > 0)) { cur = null; $("#bbout").innerHTML = '<span class="muted">Enter the finished length and width. 37.5 or 37-1/2 both work.</span>'; $("#bbopts").innerHTML = ""; return; }
       const r = bbCalc(inp, s); r.minBreak = s.min_break;
       cur = { r, inp, raw: { ...f, bordered, pick } };
-      if (bordered) {
-        $("#bbopts").innerHTML = r.options.length ? r.options.map((o, i) => `<button type="button" class="bb-opt ${!bbParsePieces(f.pieces) && i === pick ? "on" : ""}" data-o="${i}">${bbOptionSvg(r, o.pieces)}<div>${o.pieces.map((p) => f16(p, "")).join(" | ")}</div><div><b style="color:${o.pass ? "#075" : o.min < 1 ? "#c00" : "#a60"}">break ${f16(o.min)}</b>${o.std ? " · std rips" : ""}</div></button>`).join("") : '<span class="small muted">No layout fits these borders.</span>';
+      {
+        $("#bbopts").innerHTML = r.options?.length ? r.options.map((o, i) => `<button type="button" class="bb-opt ${!bbParsePieces(f.pieces) && i === pick ? "on" : ""}" data-o="${i}">${bbOptionSvg(r, o.pieces)}<div>${o.pieces.map((p) => f16(p, "")).join(" | ")}</div><div><b style="color:${o.pass ? "#075" : o.min < 1 ? "#c00" : "#a60"}">break ${f16(o.min)}</b>${o.std ? " · std rips" : ""}</div></button>`).join("") : `<span class="small muted">${bordered ? "No layout fits these borders." : "No standard-rip layout fits — type your own pieces."}</span>`;
         $("#bbopts").querySelectorAll("[data-o]").forEach((b) => (b.onclick = () => { pick = +b.dataset.o; $("#bbf").pieces.value = ""; run(); }));
       }
       $("#bbout").innerHTML = `<div class="${big ? "bb-big" : ""}">${bbSheetBody(r, inp)}</div>`;
@@ -3768,7 +3789,7 @@ async function bbOpen(saved, preset = {}) {
     $("#bbf").addEventListener("input", run); $("#bbf").addEventListener("change", run);
     el.querySelectorAll("#bbmode [data-m]").forEach((b) => (b.onclick = () => {
       bordered = b.dataset.m === "1"; el.querySelectorAll("#bbmode .chip").forEach((c) => c.classList.toggle("active", c === b));
-      $("#bbplain").style.display = bordered ? "none" : ""; $("#bbbord").style.display = bordered ? "" : "none"; run();
+      $("#bbplain").style.display = bordered ? "none" : ""; $("#bbbord").style.display = bordered ? "" : "none"; pick = 0; $("#bbf").pieces.value = ""; run();
     }));
     $("#bbbig").onclick = () => { big = !big; $("#bbbig").classList.toggle("primary", big); run(); };
     $("#bbprint").onclick = () => cur ? bbPrint(cur.r, cur.inp, big) : toast("Enter a size first");
