@@ -27,7 +27,9 @@ const paras = (text, style) => String(text ?? "").split(/\n\s*\n/).map((p) => p.
   .map((p, i) => `<p style="margin:${i ? "14px" : "0"} 0 0;${style}">${inline(p)}</p>`).join("");
 
 const section = (inner, pad = "12px 24px") => `<tr><td class="px" style="padding:${pad};background-color:${C.card}">${inner}</td></tr>`;
-const cell = (inner, style) => `<table role="presentation" border="0" cellspacing="0" cellpadding="0" width="100%"><tr><td style="padding:12px;${style}">${inner}</td></tr></table>`;
+// Big type gets a class so phones can shrink it, and never breaks inside a word ("Christma / s").
+const NOBREAK = "word-break:normal;overflow-wrap:normal;word-wrap:normal;-webkit-hyphens:none;hyphens:none";
+const cell = (inner, style, cls = "") => `<table role="presentation" border="0" cellspacing="0" cellpadding="0" width="100%"><tr><td${cls ? ` class="${cls}"` : ""} style="padding:12px;${style}">${inner}</td></tr></table>`;
 
 function shopButton(url, label = "Shop now") {
   return `<table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="background-color:${C.btnBg};border:2px solid ${C.btnText};border-collapse:separate"><tr>
@@ -52,11 +54,11 @@ export function renderEmail({ subject, preheader, blocks = [], kit = {}, product
   const body = blocks.map((b) => {
     switch (b.type) {
       case "hero": return section(`${b.eyebrow ? cell(esc(b.eyebrow), `text-align:center;font-family:${F};font-size:13px;letter-spacing:2px;text-transform:uppercase;color:${C.tan}`) : ""}
-          ${cell(`<strong>${esc(b.headline)}</strong>`, `text-align:center;font-family:${F};font-size:36px;line-height:125%;color:${C.headline}`)}
+          ${cell(`<strong>${esc(b.headline)}</strong>`, `text-align:center;font-family:${F};font-size:28px;line-height:120%;color:${C.headline};${NOBREAK}`, "t-hero")}
           ${b.sub ? cell(paras(b.sub, "text-align:center"), `font-family:${F};font-size:14px;line-height:150%;color:${C.text}`) : ""}`);
-      case "heading": return section(cell(`<strong>${esc(b.text)}</strong>`, `text-align:center;font-family:${F};font-size:24px;line-height:125%;color:${C.text}`));
+      case "heading": return section(cell(`<strong>${esc(b.text)}</strong>`, `text-align:center;font-family:${F};font-size:22px;line-height:125%;color:${C.text};${NOBREAK}`, "t-head"));
       case "text": return section(cell(paras(b.text, "text-align:center"), `font-family:${F};font-size:14px;line-height:150%;color:${C.text}`));
-      case "callout": return section(cell(`<strong><em>${inline(b.text)}</em></strong>`, `text-align:center;font-family:${F};font-size:28px;line-height:1.2;color:${C.tan}`));
+      case "callout": return section(cell(`<strong><em>${inline(b.text)}</em></strong>`, `text-align:center;font-family:${F};font-size:22px;line-height:1.25;color:${C.tan};${NOBREAK}`, "t-call"));
       case "steps": return section(cell((b.items ?? []).map((it, i) => `<p style="margin:${i ? "12px" : "0"} 0 0;text-align:center"><strong style="color:${C.tan}">${i + 1}.</strong> ${inline(it)}</p>`).join(""), `font-family:${F};font-size:14px;line-height:150%;color:${C.text}`));
       case "product": {
         const p = products[b.handle];
@@ -69,7 +71,7 @@ export function renderEmail({ subject, preheader, blocks = [], kit = {}, product
         for (let i = 0; i < list.length; i += 2) rows += `<tr><td class="stack-column" valign="top" width="276" style="width:276px">${productCell(list[i], 252)}</td><td class="stack-column" valign="top" width="276" style="width:276px">${list[i + 1] ? productCell(list[i + 1], 252) : ""}</td></tr>`;
         return section(`<table role="presentation" border="0" cellspacing="0" cellpadding="0" width="100%">${rows}</table>`, "24px");
       }
-      case "button": return section(cell(`<a href="${esc(safeUrl(b.url))}" target="_blank" style="color:${C.link};text-decoration:none"><strong>${esc(String(b.label || "Shop now").toUpperCase())} &rarr;</strong></a>`, `text-align:center;font-family:${F};font-size:20px;line-height:125%`));
+      case "button": return section(cell(`<a href="${esc(safeUrl(b.url))}" target="_blank" style="color:${C.link};text-decoration:none"><strong>${esc(String(b.label || "Shop now").toUpperCase())} &rarr;</strong></a>`, `text-align:center;font-family:${F};font-size:18px;line-height:125%;${NOBREAK}`, "t-btn"));
       case "quote": return section(cell(`<em>&ldquo;${esc(b.text)}&rdquo;</em>${b.cite ? `<br><span style="font-size:13px;color:${C.tan}">&mdash; ${esc(b.cite)}</span>` : ""}`, `text-align:center;font-family:${F};font-size:16px;line-height:150%;color:${C.text}`));
       case "divider": return section(`<table role="presentation" border="0" cellspacing="0" cellpadding="0" width="100%"><tr><td style="padding:6px 12px"><table role="presentation" border="0" cellspacing="0" cellpadding="0" width="100%"><tr><td style="font-size:0;line-height:0;border-top:1px dashed #000000">&nbsp;</td></tr></table></td></tr></table>`);
       case "note": return section(cell(paras(b.text, "text-align:center"), `font-family:${F};font-size:13px;line-height:150%;color:${C.tan}`));
@@ -88,7 +90,7 @@ export function renderEmail({ subject, preheader, blocks = [], kit = {}, product
   html,body{margin:0!important;padding:0!important;width:100%!important;-webkit-text-size-adjust:none} table{border-collapse:collapse} img{border:0;-ms-interpolation-mode:bicubic}
   a[x-apple-data-detectors]{color:inherit!important;text-decoration:none!important}
   @media screen and (max-width:600px){ .wrap{width:100%!important} .px{padding-left:12px!important;padding-right:12px!important} .mobile-table{width:100%!important} .mobile-image{width:100%!important;height:auto!important} }
-  @media screen and (max-width:480px){ .stack-column{display:block!important;width:100%!important} }
+  @media screen and (max-width:480px){ .stack-column{display:block!important;width:100%!important} .t-hero{font-size:26px!important} .t-head{font-size:20px!important} .t-call{font-size:20px!important} .t-btn{font-size:16px!important} }
 </style>
 </head>
 <body style="margin:0;padding:0;background-color:${C.page}">
