@@ -57,7 +57,7 @@ const hm = (ms) => { const m = Math.max(0, Math.floor(ms / 60000)); return `${Ma
 const timeOf = (t) => new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 async function fnCall(name, body) {
   const { data, error } = await sb.functions.invoke(name, { body });
-  if (error) { let msg = "Something went wrong"; try { msg = (await error.context.json()).error; } catch {} return { error: msg }; }
+  if (error) { let body = {}; try { body = await error.context.json(); } catch {} return { ...body, error: body.error || "Something went wrong" }; }
   return data;
 }
 const CHANNELS = ["Web", "Retail", "Commercial", "Government", "Custom"];
@@ -2602,7 +2602,7 @@ function setShopifyCount(item, listRoot) {
     <form class="stack" id="f">
       <h2>Correct count</h2>
       <div><strong>${esc(item.name)}</strong>${item.sku ? ` <span class="badge">${esc(item.sku)}</span>` : ""}</div>
-      <p class="small muted" style="margin:0">The hub shows <strong>${Number(item.quantity)}</strong> available. Enter what's actually on the shelf. This updates Shopify right away and is logged under your name.</p>
+      <p class="small muted" style="margin:0">Shopify shows <strong id="shopnow">${Number(item.quantity)}</strong> available. Enter what's actually on the shelf. This updates Shopify right away and is logged under your name.</p>
       <div><label>Counted on hand</label><input name="q" type="number" step="1" inputmode="numeric" value="${Number(item.quantity)}" required></div>
       <div><label>Type</label><select name="cat">${[...new Set([...PRODUCT_TYPES, item.category].filter(Boolean))].map((c) => `<option ${item.category === c ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></div>
       <div><label>Restock: build this many when it drops under 10</label><input name="rq" type="number" min="0" step="1" inputmode="numeric" value="${item.reorder_qty ?? ""}"></div>
@@ -2617,7 +2617,13 @@ function setShopifyCount(item, listRoot) {
       if (String(item.reorder_qty ?? "") !== rq || cat !== item.category) await sb.from("inventory_items").update({ reorder_qty: rq === "" ? null : Math.round(Number(rq)), category: cat }).eq("id", item.id);
       if (Number(inp.value) === Number(item.quantity)) { toast("Saved"); close(); return renderInventory(listRoot); }
       const r = await fnCall("shopify-inventory", { action: "set", id: item.id, quantity: Number(inp.value), expected: Number(item.quantity) });
-      if (r.error) { toast(r.error); btn.disabled = false; btn.textContent = "Update Shopify"; if (r.current !== undefined) { close(); renderInventory(listRoot); } return; }
+      if (r.error && r.current !== undefined) {
+        // Shopify changed since the list loaded (a sale, or the nightly sync). Keep the sheet open with the fresh number; one more tap sets the count.
+        item.quantity = Number(r.current); root.querySelector("#shopnow").textContent = item.quantity;
+        toast(`Shopify had ${item.quantity}. Tap Update Shopify again to set it to ${inp.value}.`);
+        btn.disabled = false; btn.textContent = "Update Shopify"; return;
+      }
+      if (r.error) { toast(r.error); btn.disabled = false; btn.textContent = "Update Shopify"; return; }
       toast(`Shopify updated: ${item.name} = ${r.quantity}`);
       close(); renderInventory(listRoot);
     };
